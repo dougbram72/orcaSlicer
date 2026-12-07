@@ -46,6 +46,7 @@
 #include "slic3r/GUI/format.hpp"
 #include "Http.hpp"
 #include "ElegooCc2Protocol.hpp"
+#include "PrintHostJob.hpp"
 #include "PrintHostSlots.hpp"
 #include "libslic3r/AppConfig.hpp"
 #include "Bonjour.hpp"
@@ -422,36 +423,73 @@ namespace Slic3r {
         return classify_printer_model(m_printerModel) == ElegooPrinterType::CC2;
     }
 
-    bool ElegooLink::fetch_canvas_trays(std::vector<ElegooCanvasTray>& trays, wxString& error, PrintHostSlotsFailure* failure) const
+    bool ElegooLink::cc2_session_target(std::string& host, std::string& serial, PrintHostSlotsFailure* failure) const
     {
-        trays.clear();
-        const std::string host = Http::get_host_from_url(m_host);
+        host = Http::get_host_from_url(m_host);
         if (host.empty()) {
-            error = _L("CANVAS trays were not read. The printer will choose the filament.");
             if (failure != nullptr)
                 *failure = PrintHostSlotsFailure::Unreachable;
             return false;
         }
-
-        const std::string token = cc2_token();
-        std::string       sn    = lookup_cc2_serial_impl(m_printerModel, m_host, m_apikey);
-        if (sn.empty()) {
+        serial = lookup_cc2_serial_impl(m_printerModel, m_host, m_apikey);
+        if (serial.empty()) {
             std::string discover_error;
-            if (!elegoo_cc2_discover_serial(host, sn, discover_error) || sn.empty()) {
-                BOOST_LOG_TRIVIAL(warning) << get_name() << ": CANVAS discovery failed: " << discover_error;
-                error = _L("CANVAS trays were not read. The printer will choose the filament.");
+            if (!elegoo_cc2_discover_serial(host, serial, discover_error) || serial.empty()) {
+                BOOST_LOG_TRIVIAL(warning) << get_name() << ": CC2 discovery failed: " << discover_error;
                 if (failure != nullptr)
                     *failure = PrintHostSlotsFailure::NoSerial;
                 return false;
             }
-            persist_sn(Http::get_host_header_value(m_host), token, sn);
+            persist_sn(Http::get_host_header_value(m_host), cc2_token(), serial);
         }
+        return true;
+    }
 
+    bool ElegooLink::fetch_canvas_trays(std::vector<ElegooCanvasTray>& trays, wxString& error, PrintHostSlotsFailure* failure) const
+    {
+        trays.clear();
+        std::string host, sn;
+        if (!cc2_session_target(host, sn, failure)) {
+            error = _L("CANVAS trays were not read. The printer will choose the filament.");
+            return false;
+        }
         std::string session_error;
-        if (!elegoo_cc2_fetch_canvas(host, sn, token, trays, session_error, failure)) {
+        if (!elegoo_cc2_fetch_canvas(host, sn, cc2_token(), trays, session_error, failure)) {
             BOOST_LOG_TRIVIAL(warning) << get_name() << ": CANVAS status failed: " << session_error;
             error = GUI::format_wxstr(_L("CANVAS trays were not read (%1%). The printer will choose the filament."), session_error);
             trays.clear();
+            return false;
+        }
+        return true;
+    }
+
+    bool ElegooLink::fetch_job_status(PrintHostJobStatus& status, wxString& error, PrintHostSlotsFailure* failure) const
+    {
+        std::string host, sn;
+        if (!cc2_session_target(host, sn, failure)) {
+            error = _L("The printer's address or serial number could not be found.");
+            return false;
+        }
+        std::string session_error;
+        if (!elegoo_cc2_fetch_job_status(host, sn, cc2_token(), status, session_error, failure)) {
+            BOOST_LOG_TRIVIAL(warning) << get_name() << ": CC2 status failed: " << session_error;
+            error = GUI::from_u8(session_error);
+            return false;
+        }
+        return true;
+    }
+
+    bool ElegooLink::send_job_command(PrintHostJobCommand command, wxString& error, PrintHostSlotsFailure* failure) const
+    {
+        std::string host, sn;
+        if (!cc2_session_target(host, sn, failure)) {
+            error = _L("The printer's address or serial number could not be found.");
+            return false;
+        }
+        std::string session_error;
+        if (!elegoo_cc2_send_job_command(host, sn, cc2_token(), command, session_error, failure)) {
+            BOOST_LOG_TRIVIAL(warning) << get_name() << ": CC2 job command failed: " << session_error;
+            error = GUI::from_u8(session_error);
             return false;
         }
         return true;

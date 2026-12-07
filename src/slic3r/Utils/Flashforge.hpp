@@ -7,6 +7,7 @@
 #include "PrintHost.hpp"
 #include "SerialMessage.hpp"
 #include "SerialMessageType.hpp"
+#include "PrintHostJob.hpp"
 #include "PrintHostSlots.hpp"
 
 namespace Slic3r { enum GCodeFlavor : unsigned char; }
@@ -51,6 +52,14 @@ public:
                                                     PrintHostSlotsFailure* failure = nullptr) const;
     // Parses a local API "detail" reply. Returns false when the body is not valid JSON.
     static bool                parse_material_slots(const std::string& body, std::vector<FlashforgeMaterialSlot>& slots, bool* supports_material_station);
+    // Reads the job the printer reports over the local API (its "detail"). On failure `failure`, where given, says why.
+    bool                       fetch_job_status(PrintHostJobStatus& status, wxString& msg, PrintHostSlotsFailure* failure = nullptr) const;
+    // Sends the printer's job `command` over the local API ("control"), whatever state the job is in.
+    bool                       send_job_command(PrintHostJobCommand command, wxString& msg, PrintHostSlotsFailure* failure = nullptr) const;
+    // Parses a local API "detail" reply's job. Returns false when the body is not valid JSON.
+    static bool                parse_job_status(const std::string& body, PrintHostJobStatus& status);
+    // The local API "control" request that sends `command` to the job.
+    static std::string         job_command_body(const std::string& serial_number, const std::string& check_code, PrintHostJobCommand command);
     static bool                discover_printers(std::vector<FlashforgeDiscoveredPrinter>& printers, wxString& msg, int timeout_ms = 10000, int idle_timeout_ms = 1500, int max_retries = 3);
 
 private:

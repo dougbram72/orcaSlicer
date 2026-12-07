@@ -1,4 +1,5 @@
 #include "ElegooCc2Protocol.hpp"
+#include "PrintHostJob.hpp"
 #include "PrintHostSlots.hpp"
 
 #include <array>
@@ -6,7 +7,9 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -337,6 +340,59 @@ bool elegoo_cc2_fetch_canvas(const std::string&             host,
         return false;
     }
     if (!parse_canvas_status(response, trays, error)) {
+        if (failure != nullptr)
+            *failure = PrintHostSlotsFailure::BadReply;
+        return false;
+    }
+    return true;
+}
+
+bool elegoo_cc2_fetch_job_status(const std::string&     host,
+                                 const std::string&     serial,
+                                 const std::string&     password,
+                                 PrintHostJobStatus&    status,
+                                 std::string&           error,
+                                 PrintHostSlotsFailure* failure)
+{
+    status = {};
+    Cc2MqttSession session(std::chrono::seconds(6));
+    std::string    response;
+    if (!session.open(host, serial, password, error) || !session.command(build_cc2_get_status(1), 1, response, error)) {
+        if (failure != nullptr)
+            *failure = session.failure();
+        return false;
+    }
+    if (!parse_cc2_job_status(response, status, error)) {
+        if (failure != nullptr)
+            *failure = PrintHostSlotsFailure::BadReply;
+        return false;
+    }
+    // The tray feeding the nozzle is in the CANVAS status, not the printer's; a status without it is still the status.
+    std::string                   canvas, canvas_error;
+    std::vector<ElegooCanvasTray> trays;
+    std::string                   ignored;
+    if (session.command(build_cc2_get_canvas(2), 2, canvas, canvas_error) && parse_canvas_status(canvas, trays, ignored))
+        status.active_slot = cc2_active_slot(trays);
+    return true;
+}
+
+bool elegoo_cc2_send_job_command(const std::string&     host,
+                                 const std::string&     serial,
+                                 const std::string&     password,
+                                 PrintHostJobCommand    command,
+                                 std::string&           error,
+                                 PrintHostSlotsFailure* failure)
+{
+    Cc2MqttSession session(std::chrono::seconds(8));
+    std::string    response;
+    if (!session.open(host, serial, password, error) || !session.command(build_cc2_job_command(1, command), 1, response, error)) {
+        if (failure != nullptr)
+            *failure = session.failure();
+        return false;
+    }
+    ElegooCc2CommandResult result;
+    if (!parse_cc2_command_result(response, result) || !result.ok) {
+        error = result.error.empty() ? "The printer rejected the command." : result.error;
         if (failure != nullptr)
             *failure = PrintHostSlotsFailure::BadReply;
         return false;

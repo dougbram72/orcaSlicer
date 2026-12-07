@@ -904,6 +904,8 @@ set(SLIC3R_GUI_SOURCES
     Utils/FlashAir.hpp
     Utils/Flashforge.cpp
     Utils/Flashforge.hpp
+    Utils/PrintHostJob.cpp
+    Utils/PrintHostJob.hpp
     Utils/PrintHostSlots.cpp
     Utils/PrintHostSlots.hpp
     Utils/FontConfigHelp.cpp

@@ -608,6 +608,80 @@ with `checks.py`'s `refused`.
 **Strength:** Partial — the read, the refusals and the request the host sends are checked exactly against an independent
 stub, but the CC2's path and a started print are not.
 
+## `test_printer_job`
+`test_printer_job.py` · Python
+
+**Tests:** `printer_status`, `print_pause`, `print_resume` and `print_stop` for a printer no agent reports for, which
+they read and command through its print host: a Flashforge printer over its local API and an Elegoo Centauri Carbon 2
+over its MQTT broker, each against a stub inside the test process. It covers:
+- The status each host reads: the shared state and the printer's own, the file, progress, layers, times,
+  temperatures and the slot feeding the nozzle, idle and with a job.
+- Each job command reaching the stub as that printer's own command, and the job's state stepping with it.
+- The commands refused in a state the job does not allow, sending nothing.
+- The read's failures as ids: no credentials, the access code refused, nothing listening.
+- A print host that reports no job: the Device tab's reply, marked as not reported, and its commands refused.
+
+**Starts from:** The AD5X installed with `printer_install` (`{vendor: "Flashforge", model: "Flashforge AD5X",
+nozzles: ["0.4"]}`) when `preset_list` does not list it installed, then `start(client, AD5X, process: "0.20mm Standard
+@FF AD5X", filaments: ["Generic PLA @Flashforge"])`; later the CC2 installed the same way (`{vendor: "Elegoo", model:
+"Elegoo Centauri Carbon 2", nozzles: ["0.4"]}`) and `start(client, CC2, process: "0.20mm Standard @Elegoo CC2 0.4
+nozzle", filaments: ["Elegoo PLA @ECC2"])`. The print-host values are set by the test as unsaved changes, with
+credentials of the test's own that only the stubs know. No printer is connected on the Device tab, or one is through
+the stub agent (`OrcaPrinterAgent`), which reports nothing: either way the commands go to the print host. The
+Flashforge host reaches its local API on port 8898 of the printer's address, and the CC2 host its broker on TCP 1883
+after asking its serial number on UDP 52700, so the stubs listen on 127.0.0.1 there: where one of those ports is taken
+the test prints `SKIP` and exits 0 having checked nothing.
+
+**Leaves:** The AD5X and the CC2 installed, with their vendors' profiles and the filaments `printer_install` installs
+with them. The CC2's serial number, as the stub gave it, in the app config's Elegoo section, which the ElegooLink host
+keeps for 127.0.0.1. The Klipper printer selected again with `start()`, its `host_type` `octoprint` and `print_host`
+`127.0.0.1:1` unsaved; the next `start()` discards them. Nothing reaches a real printer: every address is the loopback.
+
+**Decides by:** Exits 1 when a check prints FAIL or on an uncaught exception. Every refusal is asserted by its code
+with `checks.py`'s `refused`, and a `printer_state` refusal also by the state its text names.
+- The AD5X, `host_type` `flashforge`, `print_host` `127.0.0.1`, no serial number or check code: `printer_status` and
+  `print_pause` are refused `no_credentials`.
+- With the stub's credentials and the stub idle (`status` `ready`): `printer_status` replies `source` `print_host`,
+  `host` `flashforge`, `name` the AD5X, `state` `IDLE`, `job_state` `idle`, `printer_state` `ready`; nozzles `[{current:
+  219.5, target: 0}]`, bed `{current: 60, target: 0}`, chamber `{current: null, target: null}` (the stub reports the
+  chamber at 0, which is a printer without one), `active_slot` 2. `print_pause`, `print_resume` and `print_stop` are each
+  refused `printer_state` naming `idle`, and the stub got no control request.
+- The stub printing: `printer_status` replies `state` `RUNNING`, `job_state` `printing`, file `cube.gcode`, percent 50
+  (the stub's fraction 0.5), layer 20 of 40, 600 seconds elapsed, 610 remaining. `print_resume` is refused
+  `printer_state`. `print_pause` replies exactly `{printer: AD5X, state: "printing", sent: true, source: "print_host"}`
+  and the stub got one control request, `jobCtl_cmd` with action `pause`; `printer_status` then reads `job_state`
+  `paused`, and `print_pause` is refused `printer_state` naming `paused`. `print_resume` reaches the stub as action
+  `continue`, `print_stop` as `cancel`, after which `printer_status` reads `state` `FAILED`, `job_state` `stopped`.
+- The stub refusing the check code: `printer_status` and `print_stop` are refused `auth_failed`.
+- The stub stopped: `printer_status` is refused `unreachable`. The stub got exactly the actions pause, continue and
+  cancel, in that order.
+- The CC2, `print_host` `127.0.0.1`, the stub's access code: idle (status 1), `printer_status` replies `source`
+  `print_host`, `host` `elegoo_cc2`, `state` `IDLE`, `job_state` `idle`, `printer_state` `1/0`, `active_slot` null;
+  the three commands are refused `printer_state` naming `idle`, and the stub got no job command.
+- The CC2 stub printing (status 2, sub-status 2075, tray 2 active): `state` `RUNNING`, file `cube.gcode`, percent 37,
+  layer 9, `total_layers` null (the CC2 reports none), 300 seconds elapsed, 520 remaining, nozzles `[{current: 218,
+  target: 220}]`, `active_slot` 2. `print_pause` replies `sent` true and reaches the stub as method 1021; `printer_status`
+  reads `paused`; `print_resume` and `print_stop` reach it as 1023 and 1022, the stub's methods then being exactly
+  `[1021, 1023, 1022]`, and `printer_status` reads `stopped`.
+- Another access code: the stub's broker refuses the connection (return code 5) and `printer_status` is refused
+  `auth_failed`. `dialogs()` is empty.
+- The Klipper printer with an OctoPrint address: `printer_status` has no `source`, and is either `{connected: false}`
+  or the Device tab's printer with `reports` false (the stub agent connects the printer when the app has a print host
+  for it); `print_pause` is refused `no_printer_connected` in the first case and `printer_not_reporting` in the second.
+
+**Not checked:**
+- The real printers' answers to the job commands. The Flashforge `control` request and the CC2 methods 1021, 1022 and
+  1023 come from community descriptions of the protocols, not the vendors': the stubs answer what the code sends, so
+  a printer that expects something else would fail where the test passes. Pausing, resuming or stopping a real print
+  is the maintainer's to check; the status reads were checked by hand against both printers, read-only.
+- The meaning of the AD5X's `estimatedTime`, read as the time remaining.
+- A printer that an agent reports for (a Bambu printer, a Moonraker one): its status and commands are the Device
+  tab's, which `test_printers` and the Catch2 cases in `test_operations.cpp` check.
+- The Device tab itself: it still shows nothing for these printers.
+
+**Strength:** Partial — the replies, the refusals and the requests each host sends are checked exactly against
+independent stubs, but what a real printer does with the job commands is not.
+
 ## `test_web_ui`
 `test_web_ui.py` · Python
 

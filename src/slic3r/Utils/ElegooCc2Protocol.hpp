@@ -3,9 +3,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "PrintHostJob.hpp"
 #include "PrintHostSlots.hpp"
 
 namespace Slic3r {
@@ -52,10 +54,17 @@ struct ElegooCc2CommandResult
 std::string build_cc2_register(const std::string& client_id, const std::string& request_id);
 std::string build_cc2_get_canvas(int id);
 std::string build_cc2_start_print(int id, const ElegooCc2StartConfig& config);
+// The printer's status (method 1002), and the command that pauses (1021), resumes (1023) or stops (1022) its job.
+std::string build_cc2_get_status(int id);
+std::string build_cc2_job_command(int id, PrintHostJobCommand command);
 std::string canvas_slot_map_to_json(const std::vector<ElegooSlotMapEntry>& entries);
 bool        canvas_slot_map_from_json(const std::string& text, std::vector<ElegooSlotMapEntry>& entries, std::string& error);
 
 bool parse_canvas_status(const std::string& payload, std::vector<ElegooCanvasTray>& trays, std::string& error);
+// The job in a status reply (method 1002, or the api_status push): machine_status, print_status and the temperatures.
+bool parse_cc2_job_status(const std::string& payload, PrintHostJobStatus& status, std::string& error);
+// The active tray's place in `trays`, from 1; none with no tray active.
+std::optional<int> cc2_active_slot(const std::vector<ElegooCanvasTray>& trays);
 bool parse_cc2_command_result(const std::string& payload, ElegooCc2CommandResult& result);
 bool parse_cc2_register_response(const std::string& payload, std::string& error);
 bool parse_discovery_serial(const std::string& payload, std::string& serial, std::string& error);
@@ -121,6 +130,20 @@ bool elegoo_cc2_fetch_canvas(const std::string&             host,
                              std::vector<ElegooCanvasTray>& trays,
                              std::string&                   error,
                              PrintHostSlotsFailure*         failure = nullptr);
+// The printer's job, with the CANVAS tray feeding it. On failure `failure`, where given, says why.
+bool elegoo_cc2_fetch_job_status(const std::string&     host,
+                                 const std::string&     serial,
+                                 const std::string&     password,
+                                 PrintHostJobStatus&    status,
+                                 std::string&           error,
+                                 PrintHostSlotsFailure* failure = nullptr);
+// Sends the job `command`, whatever state the job is in. On failure `failure`, where given, says why.
+bool elegoo_cc2_send_job_command(const std::string&     host,
+                                 const std::string&     serial,
+                                 const std::string&     password,
+                                 PrintHostJobCommand    command,
+                                 std::string&           error,
+                                 PrintHostSlotsFailure* failure = nullptr);
 bool elegoo_cc2_start_print(const std::string&          host,
                             const std::string&          serial,
                             const std::string&          password,

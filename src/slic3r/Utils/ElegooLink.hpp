@@ -13,6 +13,7 @@
 #include "PrintHost.hpp"
 #include "OctoPrint.hpp"
 #include "ElegooCc2Protocol.hpp"
+#include "PrintHostJob.hpp"
 #include "PrintHostSlots.hpp"
 
 class WebSocketClient;
@@ -40,6 +41,13 @@ public:
     bool is_cc2() const;
     // Reads a CC2's CANVAS trays. On failure `failure`, where given, says why.
     bool fetch_canvas_trays(std::vector<ElegooCanvasTray>& trays, wxString& error, PrintHostSlotsFailure* failure = nullptr) const;
+    // Reads a CC2's job. On failure `failure`, where given, says why.
+    bool fetch_job_status(PrintHostJobStatus& status, wxString& error, PrintHostSlotsFailure* failure = nullptr) const;
+    // Sends a CC2's job `command`, whatever state the job is in. On failure `failure`, where given, says why.
+    bool send_job_command(PrintHostJobCommand command, wxString& error, PrintHostSlotsFailure* failure = nullptr) const;
+private:
+    // A CC2's MQTT address and serial number, read from the printer where it was not known; false where neither was found.
+    bool cc2_session_target(std::string& host, std::string& serial, PrintHostSlotsFailure* failure) const;
 protected:
 #ifdef WIN32
     virtual bool upload_inner_with_resolved_ip(PrintHostUpload upload_data, ProgressFn prorgess_fn, ErrorFn error_fn, InfoFn info_fn, const boost::asio::ip::address& resolved_addr) const override;

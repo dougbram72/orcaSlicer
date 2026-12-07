@@ -5,9 +5,11 @@
 #include "slic3r/GUI/MainFrame.hpp"
 #include "slic3r/Utils/ElegooCc2Protocol.hpp"
 #include "slic3r/Utils/Flashforge.hpp"
+#include "slic3r/Utils/PrintHostJob.hpp"
 #include "slic3r/Utils/PrintHostSlots.hpp"
 
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -156,6 +158,34 @@ struct Temperature
 {
     std::optional<float> current, target;
 };
+
+// Whether `printer` (connected_printer()) is one a printer agent reports for: not null, and not connected through the
+// stub agent (OrcaPrinterAgent) that a printer with no agent of its own connects through, which reports nothing.
+bool printer_reports(const MachineObject* printer);
+// The refusal of a job command to a printer connected through the stub agent, which would take it and send nothing.
+Refusal printer_not_reporting();
+
+// The selected printer's print host where it reads the printer's job itself: a Flashforge printer with its serial number
+// and check code (the local API), an Elegoo Centauri Carbon 2 (its MQTT broker). printer_status and the job commands use
+// it for a printer no agent reports for (printer_reports()).
+struct HostJobTarget
+{
+    std::string                         name;  // the printer preset's name
+    std::string                         model; // its printer_model
+    std::string                         kind;  // "flashforge" or "elegoo_cc2"
+    std::shared_ptr<DynamicPrintConfig> config;
+    std::shared_ptr<PrintHost>          host; // made from `config`
+};
+// The selected printer's HostJobTarget. UI thread.
+// Refuses: no_print_host, no_credentials (a Flashforge without its serial number or check code), host_not_supported.
+Outcome<HostJobTarget> host_job_target();
+// The job the printer reports, asked over the network: on the calling thread, which should not be the UI thread.
+// Refuses: unreachable, auth_failed, no_serial (a CC2 whose serial number could not be read), bad_reply.
+Outcome<PrintHostJobStatus> read_host_job(const HostJobTarget& target);
+// Sends `command` to the printer's job, read first as read_host_job() reads it, where the job's state allows it
+// (print_host_job_allows()). The calling thread, which should not be the UI thread.
+// Refuses: what read_host_job() gives, printer_state (naming the job's state), not_sent (the printer did not take it).
+Outcome<JobCommandSent> send_host_job_command(const HostJobTarget& target, JobCommand command);
 
 // What the Device tab's status shows for the connected printer.
 struct PrinterStatus

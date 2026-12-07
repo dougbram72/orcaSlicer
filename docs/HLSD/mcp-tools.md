@@ -285,8 +285,8 @@ with the same preference. `filament_sync_ams` refuses a printer of another model
 | `printer_test_host` | Ask the printer's print host whether it answers, as the connection dialog's Test button does |  |
 | `printer_list_slots` | The filament slots of a Flashforge IFS or an Elegoo CANVAS, read from the printer, and the slot each of the plate's filaments would take |  |
 | `printer_upload` | Upload a sliced plate to a Flashforge (local API) or ElegooLink print host without its upload dialog | `plates`, `filename`, `start_print`, `mapping`, `leveling`, `time_lapse`, `use_ifs`, `flow_calibration` |
-| `printer_status` | What the Device tab shows of the printer it is connected to: state, progress, layers, the file, temperatures |  |
-| `print_pause` | Pause that printer's print, as the Device tab's Pause does |  |
+| `printer_status` | What the Device tab shows of the printer it is connected to: state, progress, layers, the file, temperatures; for a Flashforge or a CC2 no agent reports for, the same read from the printer through its print host |  |
+| `print_pause` | Pause that printer's print, as the Device tab's Pause does, or through the print host as `printer_status` reads it |  |
 | `print_resume` | Resume its paused print, as the tab's Resume does |  |
 | `print_stop` | Stop its print, as the tab's Stop does, without the tab's question |  |
 
@@ -741,6 +741,32 @@ reports, and `printer_status` reads it. `printer_test_host` asks the print host 
 connection settings as they stand; a cloud host that wants a login is a failed test with the host's message, since
 logging in stays in the printer's connection dialog.
 
+### Printers read through their print host
+
+Some printers have a print host that reads and commands the job but no printer agent: a Flashforge printer on its local
+API (its serial number and check code set) and an Elegoo Centauri Carbon 2. The Device tab connects such a printer, if at
+all, through the stub agent (`OrcaPrinterAgent`), which reports nothing and takes every command as sent, so the tab's
+printer reads idle at zero and a job command would reach no printer. For a printer that `Ops::printer_reports()` finds no
+agent reporting for (none connected, or connected through the stub), `printer_status` and the job commands go to the
+selected printer's print host instead (`Ops::host_job_target()`), and their replies say so with `source` `print_host`.
+The hosts read the job (`Flashforge::fetch_job_status()`, the local API's `detail`; `ElegooLink::fetch_job_status()`,
+the CC2's status method 1002 and its CANVAS for the tray feeding the nozzle) into the shared `PrintHostJobStatus` of
+`PrintHostJob.hpp`, whose `PrintHostJobState` names a job's state the same for every host. The reply keeps the Device
+tab's keys where the host has the value, `state` in the tab's words, and adds `job_state`, `printer_state` (the
+printer's own), `elapsed_seconds`, `active_slot` (numbered as `printer_list_slots` numbers slots) and `errors`; what a
+printer does not report, as the CC2's layer count, is null.
+
+A job command reads the job first and is refused `printer_state`, naming its `job_state`, unless the state allows it
+(`print_host_job_allows()`: pause while printing, resume while paused, stop while preparing, printing, pausing, paused or
+resuming); then it sends the printer's own command, the Flashforge `control` request's `jobCtl_cmd` (`pause`,
+`continue`, `cancel`) or the CC2's method 1021, 1023 or 1022. A command the printer does not take is `not_sent`. These
+reads and commands go over the network on the call's own thread, not the UI thread, so the window keeps drawing while a
+printer is asked; resolving the host from the selected preset is the only part on the UI thread. A read that fails is
+refused as `printer_list_slots`'s is: `no_credentials`, `unreachable`, `auth_failed`, `no_serial`, `bad_reply`. A
+printer whose print host reads no job reads as the Device tab has it: `{"connected": false}` with none connected, and
+through the stub agent the tab's values with `reports` false, since none of them came from the printer; a job command
+to it is refused `printer_not_reporting`, where the stub agent would have taken it and sent nothing.
+
 ### Uploading without the dialog
 
 The upload dialogs of a Flashforge printer on its local API (its serial number and check code set) and of an
@@ -887,33 +913,33 @@ How the actions are made and found is in mcp-server.md, Speed Dial catalog.
 
 Each command runs under a guard (mcp-server.md, Threading):
 
-- **Inspect**, 29 commands: the lists and reads, `app_state`, `app_wait`, `app_log`, `printer_status`,
+- **Inspect**, 30 commands: the lists and reads, `app_state`, `app_wait`, `app_log`, `printer_status`, `printer_list_slots`,
   `window_screenshot`, `widget_list`, `replay_export` and the three recording commands. They run behind a
   modal dialog and inside another call.
 - **Recover**, 9 commands: `job_cancel`, `window_set`, `dialog_answer`, `dialog_auto_answer`, and the input
   commands that act on what is on screen, `widget_click`, `widget_set_value`, `keyboard_press`,
   `mouse_gesture` and `webview_run_javascript`. They act on a modal dialog that holds the app; aimed outside
   the topmost dialog, the input commands are held to the mutate rules.
-- **Mutate**, the other 97. A call is refused while a modal dialog is open, or while it would run inside
+- **Mutate**, the other 98. A call is refused while a modal dialog is open, or while it would run inside
   another call's nested loop, and changes to the project are refused while a slice, an export or a
   background job holds it.
 
 Access labels, which `tools/list` sends as MCP's annotations (mcp-server.md, Tool catalog, says why each is
 set as it is):
 
-- **read_only**, 25 commands: `tool_list`, `tool_describe`, `action_list`, `app_state`, `app_wait`, `app_log`,
+- **read_only**, 26 commands: `tool_list`, `tool_describe`, `action_list`, `app_state`, `app_wait`, `app_log`,
   `preferences_get`, `project_get_settings`, `filament_list`, `object_list`, `plate_get_settings`, `plate_list`,
   `plate_slice_stats`, `preset_list`, `settings_list`, `settings_list_pages`, `settings_get`, `printer_list_models`, `printer_status`,
-  `plugin_list`, `window_list`, `window_screenshot`, `script_list_api`, `script_describe_api` and `widget_list`. These are idempotent too, and so
+  `printer_list_slots`, `plugin_list`, `window_list`, `window_screenshot`, `script_list_api`, `script_describe_api` and `widget_list`. These are idempotent too, and so
   is `dialog_auto_answer`.
 - **destructive**, 3: `preset_delete` and `plugin_uninstall`, whose every call removes what a person made,
   with no undo, and `print_stop`, which ends a print with no question.
-- **open_world**, 21, which can reach a printer, the cloud account or the network: `tool_call`, `action_run`,
+- **open_world**, 24, which can reach a printer, the cloud account or the network: `tool_call`, `action_run`,
   `replay_run` and `script_run` through what they run; `app_open_web_page`, `app_check_for_updates`,
   `preset_save`, `preset_delete`, `preset_sync`, `filament_sync_ams`, `print_start`, `printer_send`,
-  `printer_test_host`, `print_pause`, `print_resume`, `print_stop`, `plugin_enable`, `plugin_reload`,
-  `plugin_uninstall`, `plugin_refresh` and `webview_run_javascript`. `printer_status` reads what the app holds and
-  is not among them.
+  `printer_test_host`, `printer_status` (which asks a printer through its print host where no agent reports it),
+  `printer_list_slots`, `printer_upload`, `print_pause`, `print_resume`, `print_stop`, `plugin_enable`,
+  `plugin_reload`, `plugin_uninstall`, `plugin_refresh` and `webview_run_javascript`.
 
 ## Behaviour a caller relies on
 

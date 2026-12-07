@@ -23,6 +23,7 @@
 #include "slic3r/GUI/PrintHostDialogs.hpp"
 #include "slic3r/Utils/ElegooCc2Protocol.hpp"
 #include "slic3r/Utils/Flashforge.hpp"
+#include "slic3r/Utils/PrintHostJob.hpp"
 #include "slic3r/Utils/PrintHostSlots.hpp"
 
 #include "libslic3r/ProjectTask.hpp"
@@ -145,22 +146,48 @@ NativeCommand job_command(const char* name, const char* title, Ops::JobCommand c
     NativeCommand job = mutate_tool(
         name, title,
         description + " The printer's new state arrives when it reports: read it with `printer_status`. Reply: printer (its "
-                      "name), state (the state it was in) and sent. A replay sends the command again.",
+                      "name), state (the state it was in) and sent. A printer no agent reports for whose print host reads "
+                      "the job (a Flashforge with its serial number and check code, an Elegoo Centauri Carbon 2) is "
+                      "commanded through its print host, its job read first: the reply adds source `print_host` and state is "
+                      "its `job_state`, and the command is refused `printer_state` where the job's state does not allow it, "
+                      "`not_sent` where the printer did not take it, `no_credentials`, or a failed read (`unreachable`, "
+                      "`auth_failed`, `no_serial`, `bad_reply`). A printer connected through the stub agent with a print host that "
+                      "reads no job is refused `printer_not_reporting`. A replay sends the command again.",
         object_schema({}),
         [command](const json&, ToolContext& ctx) {
-            json reply = ctx.run_ui([command] {
-                const Ops::Outcome<Ops::JobCommandSent> sent = Ops::send_job_command(Ops::connected_printer(), command);
+            // The Device tab's printer where an agent reports it, else the selected printer's print host, asked on this thread.
+            std::optional<Ops::HostJobTarget> host;
+            json                              reply = ctx.run_ui([command, &host] {
+                MachineObject* printer = Ops::connected_printer();
+                if (!Ops::printer_reports(printer)) {
+                    Ops::Outcome<Ops::HostJobTarget> target = Ops::host_job_target();
+                    if (target) {
+                        host = target.value();
+                        return json();
+                    }
+                    if (target.refusal().code == std::string("no_credentials"))
+                        throw refused(target.refusal());
+                    if (printer != nullptr)
+                        throw refused(Ops::printer_not_reporting());
+                }
+                const Ops::Outcome<Ops::JobCommandSent> sent = Ops::send_job_command(printer, command);
                 if (!sent)
                     throw refused(sent.refusal());
                 return json{{"printer", sent.value().printer}, {"state", sent.value().state}, {"sent", true}};
             });
+            if (host) {
+                const Ops::Outcome<Ops::JobCommandSent> sent = Ops::send_host_job_command(*host, command);
+                if (!sent)
+                    throw refused(sent.refusal());
+                reply = {{"printer", sent.value().printer}, {"state", sent.value().state}, {"sent", true}, {"source", "print_host"}};
+            }
             return ToolResult::ok(std::move(reply));
         },
         destructive);
     // It sends the printer a command.
     job.open_world = true;
     job.examples   = json::parse(examples);
-    return reaching({"send_job_command"}, std::move(job));
+    return reaching({"send_job_command", "host_job_target", "send_host_job_command"}, std::move(job));
 }
 
 json plates_prop(const char* all)
@@ -256,6 +283,39 @@ json printer_status_reply(const std::optional<Ops::PrinterStatus>& status)
             {"error_code", status->error_code},
             {"temperatures",
              {{"nozzles", std::move(nozzles)}, {"bed", temperature(status->bed)}, {"chamber", temperature(status->chamber)}}}};
+}
+
+json host_temperature(const PrintHostJobTemperature& t)
+{
+    return {{"current", t.current ? json(*t.current) : json()}, {"target", t.target ? json(*t.target) : json()}};
+}
+
+template<class T> json optional_json(const std::optional<T>& value) { return value ? json(*value) : json(); }
+
+// printer_status for a printer read through its print host: the Device tab's keys where the host has the value.
+json host_status_reply(const Ops::HostJobTarget& target, const PrintHostJobStatus& status)
+{
+    return {{"connected", true},
+            {"source", "print_host"},
+            {"host", target.kind},
+            {"name", target.name},
+            {"model", target.model.empty() ? json() : json(target.model)},
+            {"online", true},
+            {"state", print_host_job_state_device_name(status.state)},
+            {"job_state", print_host_job_state_id(status.state)},
+            {"printer_state", status.printer_state},
+            {"percent", optional_json(status.percent)},
+            {"elapsed_seconds", optional_json(status.elapsed_seconds)},
+            {"remaining_seconds", optional_json(status.remaining_seconds)},
+            {"layer", optional_json(status.layer)},
+            {"total_layers", optional_json(status.total_layers)},
+            {"file", status.file},
+            {"active_slot", optional_json(status.active_slot)},
+            {"errors", status.errors},
+            {"temperatures",
+             {{"nozzles", json::array({host_temperature(status.nozzle)})},
+              {"bed", host_temperature(status.bed)},
+              {"chamber", host_temperature(status.chamber)}}}};
 }
 
 std::string read_print_plates(const json& args, std::optional<int>& plate, bool& all)
@@ -483,13 +543,48 @@ void register_printer_tools(CommandCatalog& catalog)
         "(IDLE, PREPARE, RUNNING, PAUSE, FINISH, FAILED...), stage (a number), percent, `remaining_seconds`, layer, "
         "`total_layers`, file (the job's name), `error_code`, and temperatures: nozzles (one `{current, target}` each), bed and "
         "chamber, null where the tab shows none. With no printer connected the reply is `{\"connected\": false}`, which is no "
-        "error. The values are what the printer last reported.",
+        "error. The values are what the printer last reported; with `reports` false, the printer is connected through the stub "
+        "agent, which reports nothing, and they are not the printer's. A printer no agent reports for (the Device tab connected through "
+        "the stub agent, or not at all) whose print host reads the job itself, a Flashforge with its serial number and check "
+        "code or an Elegoo Centauri Carbon 2, is asked over the network instead; the reply then has source `print_host`, host "
+        "(`flashforge` or `elegoo_cc2`), name (the printer preset), model, online, state in the tab's words (IDLE, PREPARE, "
+        "RUNNING, PAUSE, FINISH, FAILED, and BUSY for the printer's own work), `job_state` (idle, preparing, printing, pausing, "
+        "paused, resuming, stopping, stopped, finished, busy, error, unknown), `printer_state` (the printer's own), percent, "
+        "`elapsed_seconds`, `remaining_seconds`, layer, `total_layers`, file, `active_slot` (the slot feeding the nozzle, as "
+        "printer_list_slots numbers it), errors and temperatures, null where the printer reports none. Refused then: "
+        "`no_credentials`, and a read that failed: `unreachable`, `auth_failed`, `no_serial` or `bad_reply`.",
         object_schema({}), [](const json&, ToolContext& ctx) {
-            return ToolResult::ok(ctx.run_ui([] { return printer_status_reply(Ops::printer_status(Ops::connected_printer())); }));
+            std::optional<Ops::HostJobTarget> host;
+            json                              reply = ctx.run_ui([&host] {
+                MachineObject* printer = Ops::connected_printer();
+                if (!Ops::printer_reports(printer)) {
+                    Ops::Outcome<Ops::HostJobTarget> target = Ops::host_job_target();
+                    if (target) {
+                        host = target.value();
+                        return json();
+                    }
+                    if (target.refusal().code == std::string("no_credentials"))
+                        throw refused(target.refusal());
+                }
+                json out = printer_status_reply(Ops::printer_status(printer));
+                // A printer connected through the stub agent: nothing it shows was reported.
+                if (printer != nullptr && !Ops::printer_reports(printer))
+                    out["reports"] = false;
+                return out;
+            });
+            if (host) {
+                const Ops::Outcome<PrintHostJobStatus> read = Ops::read_host_job(*host);
+                if (!read)
+                    throw refused(read.refusal());
+                reply = host_status_reply(*host, read.value());
+            }
+            return ToolResult::ok(std::move(reply));
         });
+    // It may ask the printer over the network.
+    status.open_world = true;
     status.examples = json::parse(R"json([
         {"title": "Read the connected printer's state and temperatures", "calls": [{"tool": "printer_status", "args": {}}]}])json");
-    catalog.add(std::move(status));
+    catalog.add(reaching({"host_job_target", "read_host_job"}, std::move(status)));
 
     NativeCommand filaments = inspect_tool(
         "printer_list_slots", L("Printer filament slots"),

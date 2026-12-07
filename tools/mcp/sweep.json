@@ -24,6 +24,7 @@
     "test_preferences": {"path": "test_preferences.py"},
     "test_presets": {"path": "test_presets.py", "timeout_s": 1500},
     "test_printer_upload": {"path": "test_printer_upload.py"},
+    "test_printer_job": {"path": "test_printer_job.py"},
     "test_printers": {"path": "test_printers.py"},
     "test_project_open_settings": {"path": "test_project_open_settings.py", "launch": "own", "args": ["--bin", "{bin}"]},
     "test_recording": {"path": "test_recording.py"},

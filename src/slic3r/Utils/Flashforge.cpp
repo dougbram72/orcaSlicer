@@ -1,5 +1,6 @@
 #include "Flashforge.hpp"
 #include <algorithm>
+#include <optional>
 #include <array>
 #include <boost/algorithm/string/trim.hpp>
 #include <boost/asio/io_context.hpp>
@@ -49,6 +50,7 @@
 #include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/I18N.hpp"
 #include "Http.hpp"
+#include "PrintHostJob.hpp"
 #include "PrintHostSlots.hpp"
 #include "TCPConsole.hpp"
 #include "SerialMessage.hpp"
@@ -540,6 +542,127 @@ bool Flashforge::fetch_material_slots(std::vector<FlashforgeMaterialSlot>& slots
     }
 
     return true;
+}
+
+namespace {
+
+// The local API's job states. "cancel" is a stopped job and "completed" one printed to its end.
+PrintHostJobState flashforge_job_state(const std::string& status)
+{
+    if (status == "ready")
+        return PrintHostJobState::Idle;
+    if (status == "heating")
+        return PrintHostJobState::Preparing;
+    if (status == "printing")
+        return PrintHostJobState::Printing;
+    if (status == "pausing")
+        return PrintHostJobState::Pausing;
+    if (status == "paused")
+        return PrintHostJobState::Paused;
+    if (status == "canceling" || status == "cancelling")
+        return PrintHostJobState::Stopping;
+    if (status == "cancel")
+        return PrintHostJobState::Stopped;
+    if (status == "completed")
+        return PrintHostJobState::Finished;
+    if (status == "busy" || status == "calibrate_doing")
+        return PrintHostJobState::Busy;
+    if (status == "error")
+        return PrintHostJobState::Error;
+    return PrintHostJobState::Unknown;
+}
+
+std::optional<float> json_float(const json& object, const char* key)
+{
+    const auto it = object.find(key);
+    return it != object.end() && it->is_number() ? std::optional<float>(it->get<float>()) : std::nullopt;
+}
+
+std::optional<int> json_rounded(const json& object, const char* key)
+{
+    const std::optional<float> value = json_float(object, key);
+    return value ? std::optional<int>(static_cast<int>(*value + 0.5f)) : std::nullopt;
+}
+
+} // namespace
+
+bool Flashforge::parse_job_status(const std::string& body, PrintHostJobStatus& status)
+{
+    status = {};
+    const json parsed = json::parse(body, nullptr, false, true);
+    if (!parsed.is_object())
+        return false;
+    const json& detail = parsed.contains("detail") && parsed["detail"].is_object() ? parsed["detail"] : parsed;
+
+    status.printer_state = detail.value("status", std::string());
+    status.state         = flashforge_job_state(status.printer_state);
+    status.file          = detail.value("printFileName", std::string());
+    // printProgress is a fraction of 1.
+    if (const std::optional<float> progress = json_float(detail, "printProgress"))
+        status.percent = static_cast<int>(std::clamp(*progress <= 1.f ? *progress * 100.f : *progress, 0.f, 100.f) + 0.5f);
+    status.layer             = json_rounded(detail, "printLayer");
+    status.total_layers      = json_rounded(detail, "targetPrintLayer");
+    status.elapsed_seconds   = json_rounded(detail, "printDuration");
+    status.remaining_seconds = json_rounded(detail, "estimatedTime");
+    // A single-nozzle printer reports its nozzle as the right one.
+    status.nozzle = {json_float(detail, "rightTemp"), json_float(detail, "rightTargetTemp")};
+    status.bed    = {json_float(detail, "platTemp"), json_float(detail, "platTargetTemp")};
+    // A printer with no chamber reports its chamber at 0.
+    const PrintHostJobTemperature chamber{json_float(detail, "chamberTemp"), json_float(detail, "chamberTargetTemp")};
+    if (chamber.current.value_or(0.f) > 0.f || chamber.target.value_or(0.f) > 0.f)
+        status.chamber = chamber;
+    if (detail.value("hasMatlStation", false) && detail.contains("matlStationInfo") && detail["matlStationInfo"].is_object())
+        if (const std::optional<int> slot = json_rounded(detail["matlStationInfo"], "currentSlot"); slot && *slot > 0)
+            status.active_slot = slot;
+    if (const auto error = detail.find("errorCode"); error != detail.end()) {
+        if (error->is_string() && !error->get<std::string>().empty())
+            status.errors.push_back(error->get<std::string>());
+        else if (error->is_number_integer() && error->get<int>() != 0)
+            status.errors.push_back(std::to_string(error->get<int>()));
+    }
+    return true;
+}
+
+std::string Flashforge::job_command_body(const std::string& serial_number, const std::string& check_code, PrintHostJobCommand command)
+{
+    const char* action = command == PrintHostJobCommand::Pause ? "pause" : command == PrintHostJobCommand::Resume ? "continue" : "cancel";
+    return json{{"serialNumber", serial_number},
+                {"checkCode", check_code},
+                {"payload", {{"cmd", "jobCtl_cmd"}, {"args", {{"jobID", ""}, {"action", action}}}}}}
+        .dump();
+}
+
+bool Flashforge::fetch_job_status(PrintHostJobStatus& status, wxString& msg, PrintHostSlotsFailure* failure) const
+{
+    status = {};
+    if (m_serial_number.empty() || m_check_code.empty()) {
+        msg = _(L("Flashforge local API requires both serial number and access code."));
+        if (failure != nullptr)
+            *failure = PrintHostSlotsFailure::NoCredentials;
+        return false;
+    }
+    std::string body;
+    if (!request_local_api_json("detail", json{{"serialNumber", m_serial_number}, {"checkCode", m_check_code}}.dump(), body, msg, failure))
+        return false;
+    if (!parse_job_status(body, status)) {
+        msg = _(L("Flashforge returned an invalid JSON response."));
+        if (failure != nullptr)
+            *failure = PrintHostSlotsFailure::BadReply;
+        return false;
+    }
+    return true;
+}
+
+bool Flashforge::send_job_command(PrintHostJobCommand command, wxString& msg, PrintHostSlotsFailure* failure) const
+{
+    if (m_serial_number.empty() || m_check_code.empty()) {
+        msg = _(L("Flashforge local API requires both serial number and access code."));
+        if (failure != nullptr)
+            *failure = PrintHostSlotsFailure::NoCredentials;
+        return false;
+    }
+    std::string body;
+    return request_local_api_json("control", job_command_body(m_serial_number, m_check_code, command), body, msg, failure);
 }
 
 bool Flashforge::parse_material_slots(const std::string& body, std::vector<FlashforgeMaterialSlot>& slots, bool* supports_material_station)

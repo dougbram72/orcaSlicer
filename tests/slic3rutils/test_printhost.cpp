@@ -26,6 +26,7 @@
 #include "slic3r/Utils/Flashforge.hpp"
 #include "slic3r/Utils/Http.hpp"
 #include "slic3r/Utils/ElegooCc2Protocol.hpp"
+#include "slic3r/Utils/PrintHostJob.hpp"
 #include "slic3r/Utils/PrintHostSlots.hpp"
 #include "libslic3r/ProjectTask.hpp"
 
@@ -610,4 +611,148 @@ TEST_CASE("Slot read failures have stable ids", "[PrintHost][SlotMapping]")
     CHECK(std::string(print_host_slots_failure_code(PrintHostSlotsFailure::NoSerial)) == "no_serial");
     CHECK(std::string(print_host_slots_failure_code(PrintHostSlotsFailure::BadReply)) == "bad_reply");
     CHECK(std::string(print_host_slots_failure_code(PrintHostSlotsFailure::None)).empty());
+}
+
+// ---- Print host jobs ----
+
+TEST_CASE("A Flashforge job is read from the local API's detail", "[PrintHost][PrintHostJob]")
+{
+    const std::string body = R"({"code":0,"message":"Success","detail":{
+        "status":"printing","printFileName":"cube.gcode","printProgress":0.425,"printLayer":12,"targetPrintLayer":40,
+        "printDuration":615,"estimatedTime":830.4,"rightTemp":219.5,"rightTargetTemp":220,"platTemp":59.8,"platTargetTemp":60,
+        "chamberTemp":0,"chamberTargetTemp":0,"errorCode":"","hasMatlStation":true,
+        "matlStationInfo":{"currentSlot":3,"slotCnt":4,"slotInfos":[]}}})";
+    PrintHostJobStatus status;
+    REQUIRE(Flashforge::parse_job_status(body, status));
+    CHECK(status.state == PrintHostJobState::Printing);
+    CHECK(status.printer_state == "printing");
+    CHECK(status.file == "cube.gcode");
+    CHECK(status.percent == 43);
+    CHECK((status.layer == 12 && status.total_layers == 40));
+    CHECK((status.elapsed_seconds == 615 && status.remaining_seconds == 830));
+    CHECK((status.nozzle.current == 219.5f && status.nozzle.target == 220.f));
+    CHECK((status.bed.current == 59.8f && status.bed.target == 60.f));
+    // A chamber reported at 0 is a printer without one.
+    CHECK((!status.chamber.current && !status.chamber.target));
+    CHECK(status.active_slot == 3);
+    CHECK(status.errors.empty());
+}
+
+TEST_CASE("A Flashforge job state is one of the shared states", "[PrintHost][PrintHostJob]")
+{
+    const auto [printer, state] = GENERATE(table<std::string, PrintHostJobState>({{"ready", PrintHostJobState::Idle},
+                                                                                {"heating", PrintHostJobState::Preparing},
+                                                                                {"pausing", PrintHostJobState::Pausing},
+                                                                                {"paused", PrintHostJobState::Paused},
+                                                                                {"cancel", PrintHostJobState::Stopped},
+                                                                                {"completed", PrintHostJobState::Finished},
+                                                                                {"busy", PrintHostJobState::Busy},
+                                                                                {"error", PrintHostJobState::Error},
+                                                                                {"warming up", PrintHostJobState::Unknown}}));
+    PrintHostJobStatus status;
+    REQUIRE(Flashforge::parse_job_status(R"({"code":0,"detail":{"status":")" + printer + R"(","errorCode":"E0011"}})", status));
+    INFO(printer);
+    CHECK(status.state == state);
+    CHECK(status.errors == std::vector<std::string>{"E0011"});
+    // Nothing reported is nothing read: no material station, no slot.
+    CHECK(!status.active_slot);
+    CHECK(!status.percent);
+}
+
+TEST_CASE("A Flashforge job command is the local API's jobCtl_cmd", "[PrintHost][PrintHostJob]")
+{
+    const auto [command, action] = GENERATE(table<PrintHostJobCommand, std::string>(
+        {{PrintHostJobCommand::Pause, "pause"}, {PrintHostJobCommand::Resume, "continue"}, {PrintHostJobCommand::Stop, "cancel"}}));
+    const nlohmann::json body = nlohmann::json::parse(Flashforge::job_command_body("SN1", "code", command));
+    CHECK(body["serialNumber"] == "SN1");
+    CHECK(body["checkCode"] == "code");
+    CHECK(body["payload"]["cmd"] == "jobCtl_cmd");
+    CHECK(body["payload"]["args"]["action"] == action);
+    CHECK(body["payload"]["args"]["jobID"] == "");
+}
+
+TEST_CASE("A CC2 job is read from its status reply", "[PrintHost][PrintHostJob]")
+{
+    const std::string payload = R"({"id":1,"method":1002,"result":{"error_code":0,
+        "extruder":{"target":220,"temperature":218},"heater_bed":{"target":60,"temperature":59},
+        "machine_status":{"exception_status":[],"progress":37,"status":2,"sub_status":2075},
+        "print_status":{"current_layer":9,"filename":"cube.gcode","print_duration":300,"remaining_time_sec":520,"state":"printing"}}})";
+    PrintHostJobStatus status;
+    std::string        error;
+    REQUIRE(parse_cc2_job_status(payload, status, error));
+    CHECK(status.state == PrintHostJobState::Printing);
+    CHECK(status.printer_state == "2/2075");
+    CHECK(status.file == "cube.gcode");
+    CHECK(status.percent == 37);
+    CHECK(status.layer == 9);
+    // The CC2 does not report its layer count.
+    CHECK(!status.total_layers);
+    CHECK((status.elapsed_seconds == 300 && status.remaining_seconds == 520));
+    CHECK((status.nozzle.current == 218.f && status.nozzle.target == 220.f));
+    CHECK((status.bed.current == 59.f && status.bed.target == 60.f));
+    CHECK(!status.chamber.current);
+    CHECK(status.errors.empty());
+}
+
+TEST_CASE("A CC2 job state is read from its status and sub-status", "[PrintHost][PrintHostJob]")
+{
+    const auto [machine, sub, state] = GENERATE(table<int, int, PrintHostJobState>({{1, 0, PrintHostJobState::Idle},
+                                                                                     {2, 1045, PrintHostJobState::Preparing},
+                                                                                     {2, 2501, PrintHostJobState::Pausing},
+                                                                                     {2, 2502, PrintHostJobState::Paused},
+                                                                                     {2, 2401, PrintHostJobState::Resuming},
+                                                                                     {2, 2503, PrintHostJobState::Stopping},
+                                                                                     {2, 2504, PrintHostJobState::Stopped},
+                                                                                     {2, 2077, PrintHostJobState::Finished},
+                                                                                     {5, 0, PrintHostJobState::Busy},
+                                                                                     {14, 0, PrintHostJobState::Error}}));
+    const std::string payload = R"({"result":{"machine_status":{"status":)" + std::to_string(machine) + R"(,"sub_status":)" +
+                                std::to_string(sub) + R"(,"exception_status":[101]}}})";
+    PrintHostJobStatus status;
+    std::string        error;
+    INFO(machine << "/" << sub);
+    REQUIRE(parse_cc2_job_status(payload, status, error));
+    CHECK(status.state == state);
+    CHECK(status.errors == std::vector<std::string>{"101"});
+
+    CHECK_FALSE(parse_cc2_job_status(R"({"result":{"error_code":0}})", status, error));
+    CHECK_FALSE(parse_cc2_job_status("not json", status, error));
+}
+
+TEST_CASE("A CC2 job command is its method with no parameters", "[PrintHost][PrintHostJob]")
+{
+    const auto [command, method] = GENERATE(table<PrintHostJobCommand, int>(
+        {{PrintHostJobCommand::Pause, 1021}, {PrintHostJobCommand::Resume, 1023}, {PrintHostJobCommand::Stop, 1022}}));
+    const nlohmann::json request = nlohmann::json::parse(build_cc2_job_command(7, command));
+    CHECK(request["id"] == 7);
+    CHECK(request["method"] == method);
+    CHECK(request["params"] == nlohmann::json::object());
+    CHECK(nlohmann::json::parse(build_cc2_get_status(3))["method"] == 1002);
+}
+
+TEST_CASE("The CANVAS tray feeding the nozzle is its place in the list", "[PrintHost][PrintHostJob]")
+{
+    std::vector<ElegooCanvasTray> trays(4);
+    for (ElegooCanvasTray& tray : trays)
+        tray.status = 1;
+    CHECK(!cc2_active_slot(trays));
+    trays[2].status = 2;
+    CHECK(cc2_active_slot(trays) == 3);
+}
+
+TEST_CASE("A job command is taken only in the states the printer takes it in", "[PrintHost][PrintHostJob]")
+{
+    using S = PrintHostJobState;
+    using C = PrintHostJobCommand;
+    for (S state : {S::Unknown, S::Idle, S::Preparing, S::Printing, S::Pausing, S::Paused, S::Resuming, S::Stopping, S::Stopped,
+                    S::Finished, S::Busy, S::Error}) {
+        INFO(print_host_job_state_id(state));
+        CHECK(print_host_job_allows(state, C::Pause) == (state == S::Printing));
+        CHECK(print_host_job_allows(state, C::Resume) == (state == S::Paused));
+        CHECK(print_host_job_allows(state, C::Stop) ==
+              (state == S::Preparing || state == S::Printing || state == S::Pausing || state == S::Paused || state == S::Resuming));
+    }
+    CHECK(std::string(print_host_job_state_device_name(S::Printing)) == "RUNNING");
+    CHECK(std::string(print_host_job_state_device_name(S::Paused)) == "PAUSE");
+    CHECK(std::string(print_host_job_state_device_name(S::Stopped)) == "FAILED");
 }

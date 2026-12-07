@@ -23,7 +23,9 @@
 #include "slic3r/Utils/ElegooLink.hpp"
 #include "slic3r/Utils/Flashforge.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
+#include "slic3r/Utils/NetworkAgentFactory.hpp"
 #include "slic3r/Utils/PrintHost.hpp"
+#include "slic3r/Utils/PrintHostJob.hpp"
 #include "slic3r/Utils/PrintHostSlots.hpp"
 
 #include "libslic3r/Config.hpp"
@@ -38,6 +40,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <wx/app.h>
@@ -392,6 +395,96 @@ Outcome<JobCommandSent> send_job_command(MachineObject* printer, JobCommand comm
     if (published != 0)
         return job_command_failure(published);
     return sent;
+}
+
+bool printer_reports(const MachineObject* printer)
+{
+    return printer != nullptr && printer->printer_agent_id != ORCA_PRINTER_AGENT_ID;
+}
+
+Refusal printer_not_reporting()
+{
+    return {RefusalKind::Precondition, "printer_not_reporting",
+            L("The Device tab's printer is connected through an agent that reports nothing and sends no commands, and its print "
+              "host reports no job.")};
+}
+
+Outcome<HostJobTarget> host_job_target()
+{
+    assert(wxThread::IsMain());
+    SlotHost found = slot_host();
+    if (found.host == nullptr || print_host_address(found.config).empty())
+        return no_print_host();
+    if (found.flashforge_without_credentials)
+        return Refusal{RefusalKind::Precondition, "no_credentials",
+                       L("This Flashforge printer has no serial number and check code, which reading its job needs. Set them in "
+                         "the printer's connection settings.")};
+    if (found.kind == HostSlotsKind::None)
+        return Refusal{RefusalKind::Precondition, "host_not_supported",
+                       L("This printer's print host reports no job. Connect the printer on the Device tab to read it.")};
+    HostJobTarget target;
+    const Preset& preset = wxGetApp().preset_bundle->printers.get_edited_preset();
+    target.name          = preset.name;
+    target.model         = normalize_elegoo_printer_model(found.config.opt_string("printer_model"));
+    target.kind          = found.kind == HostSlotsKind::FlashforgeIfs ? "flashforge" : "elegoo_cc2";
+    target.config        = std::make_shared<DynamicPrintConfig>(std::move(found.config));
+    // The host keeps what it read of the config it was made from, so it is made again from the copy it is kept with.
+    target.host.reset(PrintHost::get_print_host(target.config.get()));
+    return target;
+}
+
+namespace {
+
+Refusal host_job_failure(PrintHostSlotsFailure failure, const wxString& message)
+{
+    const char* code = print_host_slots_failure_code(failure);
+    return Refusal{RefusalKind::Precondition, *code != '\0' ? code : "bad_reply", L("The printer's job could not be read: %1%"),
+                   {into_u8(message)}};
+}
+
+PrintHostJobCommand host_command(JobCommand command)
+{
+    return command == JobCommand::Pause ? PrintHostJobCommand::Pause : command == JobCommand::Resume ? PrintHostJobCommand::Resume : PrintHostJobCommand::Stop;
+}
+
+} // namespace
+
+Outcome<PrintHostJobStatus> read_host_job(const HostJobTarget& target)
+{
+    PrintHostJobStatus    status;
+    wxString              message;
+    PrintHostSlotsFailure failure = PrintHostSlotsFailure::BadReply;
+    const bool            read    = target.kind == "flashforge" ?
+                                        static_cast<const Flashforge*>(target.host.get())->fetch_job_status(status, message, &failure) :
+                                        static_cast<const ElegooLink*>(target.host.get())->fetch_job_status(status, message, &failure);
+    if (!read)
+        return host_job_failure(failure, message);
+    return status;
+}
+
+Outcome<JobCommandSent> send_host_job_command(const HostJobTarget& target, JobCommand command)
+{
+    const Outcome<PrintHostJobStatus> status = read_host_job(target);
+    if (!status)
+        return status.refusal();
+    const PrintHostJobState state = status.value().state;
+    if (!print_host_job_allows(state, host_command(command))) {
+        const char* why = command == JobCommand::Pause  ? L("The printer's state is %1%, in which its print cannot be paused.") :
+                          command == JobCommand::Resume ? L("The printer's state is %1%, in which no print is paused to resume.") :
+                                                          L("The printer's state is %1%, in which no print runs to stop.");
+        return Refusal{RefusalKind::Precondition, "printer_state", why, {print_host_job_state_id(state)}};
+    }
+    wxString              message;
+    PrintHostSlotsFailure failure = PrintHostSlotsFailure::BadReply;
+    const bool            sent    = target.kind == "flashforge" ?
+                                        static_cast<const Flashforge*>(target.host.get())->send_job_command(host_command(command), message, &failure) :
+                                        static_cast<const ElegooLink*>(target.host.get())->send_job_command(host_command(command), message, &failure);
+    if (!sent) {
+        if (failure == PrintHostSlotsFailure::Unreachable)
+            return host_job_failure(failure, message);
+        return Refusal{RefusalKind::Precondition, "not_sent", L("The printer did not take the command: %1%"), {into_u8(message)}};
+    }
+    return JobCommandSent{target.name, print_host_job_state_id(state)};
 }
 
 std::string printer_model_name(const MachineObject& printer, const PresetBundle* bundle)

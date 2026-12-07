@@ -1,10 +1,14 @@
 #include "ElegooCc2Protocol.hpp"
+#include "PrintHostJob.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <iomanip>
+#include <optional>
 #include <random>
 #include <sstream>
+#include <string>
 
 #include <nlohmann/json.hpp>
 
@@ -195,6 +199,111 @@ std::string build_cc2_start_print(int id, const ElegooCc2StartConfig& config)
                 {"method", 1020},
                 {"params", json{{"storage_media", "local"}, {"filename", config.filename}, {"config", std::move(body)}}}}
         .dump();
+}
+
+std::string build_cc2_get_status(int id)
+{
+    return json{{"id", id}, {"method", 1002}, {"params", json::object()}}.dump();
+}
+
+std::string build_cc2_job_command(int id, PrintHostJobCommand command)
+{
+    const int method = command == PrintHostJobCommand::Pause ? 1021 : command == PrintHostJobCommand::Resume ? 1023 : 1022;
+    return json{{"id", id}, {"method", method}, {"params", json::object()}}.dump();
+}
+
+namespace {
+
+// machine_status's status and sub_status. Status 2 is a job, which its sub-status tells the stage of; the others are
+// the machine's own work (1 is idle, 14 an emergency stop, 15 the recovery after a power loss).
+PrintHostJobState cc2_job_state(int status, int sub_status, const std::string& print_state)
+{
+    switch (status) {
+    case 1: return PrintHostJobState::Idle;
+    case 14: return PrintHostJobState::Error;
+    case 2: break;
+    default: return status >= 0 ? PrintHostJobState::Busy : PrintHostJobState::Unknown;
+    }
+    switch (sub_status) {
+    case 2077: return PrintHostJobState::Finished;
+    case 2401:
+    case 2402: return PrintHostJobState::Resuming;
+    case 2501: return PrintHostJobState::Pausing;
+    case 2502:
+    case 2505: return PrintHostJobState::Paused;
+    case 2503: return PrintHostJobState::Stopping;
+    case 2504: return PrintHostJobState::Stopped;
+    case 1045:
+    case 1096:
+    case 1405:
+    case 1906:
+    case 1081:
+    case 1082:
+    case 1086: return PrintHostJobState::Preparing;
+    case 2075: return PrintHostJobState::Printing;
+    default: break;
+    }
+    if (print_state == "paused")
+        return PrintHostJobState::Paused;
+    if (print_state == "complete" || print_state == "completed")
+        return PrintHostJobState::Finished;
+    if (print_state == "cancelled" || print_state == "canceled")
+        return PrintHostJobState::Stopped;
+    return PrintHostJobState::Printing;
+}
+
+std::optional<float> json_temperature(const json& object, const char* section, const char* key)
+{
+    const auto part = object.find(section);
+    if (part == object.end() || !part->is_object())
+        return std::nullopt;
+    const auto value = part->find(key);
+    return value != part->end() && value->is_number() ? std::optional<float>(value->get<float>()) : std::nullopt;
+}
+
+} // namespace
+
+bool parse_cc2_job_status(const std::string& payload, PrintHostJobStatus& status, std::string& error)
+{
+    status            = {};
+    const json root   = json::parse(payload, nullptr, false);
+    const json* body  = root.is_object() && root.contains("result") && root["result"].is_object() ? &root["result"] : &root;
+    if (!body->is_object() || !body->contains("machine_status") || !(*body)["machine_status"].is_object()) {
+        error = "The printer's status had no machine status.";
+        return false;
+    }
+    const json& machine    = (*body)["machine_status"];
+    const json  print      = body->contains("print_status") && (*body)["print_status"].is_object() ? (*body)["print_status"] : json::object();
+    const int   state      = json_int(machine, "status", -1);
+    const int   sub_status = json_int(machine, "sub_status", 0);
+    status.printer_state   = std::to_string(state) + "/" + std::to_string(sub_status);
+    status.state           = cc2_job_state(state, sub_status, json_string(print, "state"));
+    status.file            = json_string(print, "filename");
+    if (machine.contains("progress") && machine["progress"].is_number())
+        status.percent = std::clamp(json_int(machine, "progress", 0), 0, 100);
+    if (print.contains("current_layer") && print["current_layer"].is_number())
+        status.layer = json_int(print, "current_layer", 0);
+    if (print.contains("total_layer") && print["total_layer"].is_number())
+        status.total_layers = json_int(print, "total_layer", 0);
+    if (print.contains("print_duration") && print["print_duration"].is_number())
+        status.elapsed_seconds = json_int(print, "print_duration", 0);
+    if (print.contains("remaining_time_sec") && print["remaining_time_sec"].is_number())
+        status.remaining_seconds = json_int(print, "remaining_time_sec", 0);
+    status.nozzle  = {json_temperature(*body, "extruder", "temperature"), json_temperature(*body, "extruder", "target")};
+    status.bed     = {json_temperature(*body, "heater_bed", "temperature"), json_temperature(*body, "heater_bed", "target")};
+    status.chamber = {json_temperature(*body, "chamber_sensor", "temperature"), std::nullopt};
+    if (machine.contains("exception_status") && machine["exception_status"].is_array())
+        for (const json& code : machine["exception_status"])
+            status.errors.push_back(code.is_string() ? code.get<std::string>() : code.dump());
+    return true;
+}
+
+std::optional<int> cc2_active_slot(const std::vector<ElegooCanvasTray>& trays)
+{
+    for (size_t i = 0; i < trays.size(); ++i)
+        if (trays[i].status == 2)
+            return static_cast<int>(i) + 1;
+    return std::nullopt;
 }
 
 std::string canvas_slot_map_to_json(const std::vector<ElegooSlotMapEntry>& entries)

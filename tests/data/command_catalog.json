@@ -6789,7 +6789,7 @@
   },
   {
    "completion": "immediate",
-   "description": "Read what the Device tab shows of the printer it is connected to, without sending it anything. Reply: connected; with a printer, name, model (null where the tab would say Unknown), `printer_type` (the model's id), online, state (IDLE, PREPARE, RUNNING, PAUSE, FINISH, FAILED...), stage (a number), percent, `remaining_seconds`, layer, `total_layers`, file (the job's name), `error_code`, and temperatures: nozzles (one `{current, target}` each), bed and chamber, null where the tab shows none. With no printer connected the reply is `{\"connected\": false}`, which is no error. The values are what the printer last reported.",
+   "description": "Read what the Device tab shows of the printer it is connected to, without sending it anything. Reply: connected; with a printer, name, model (null where the tab would say Unknown), `printer_type` (the model's id), online, state (IDLE, PREPARE, RUNNING, PAUSE, FINISH, FAILED...), stage (a number), percent, `remaining_seconds`, layer, `total_layers`, file (the job's name), `error_code`, and temperatures: nozzles (one `{current, target}` each), bed and chamber, null where the tab shows none. With no printer connected the reply is `{\"connected\": false}`, which is no error. The values are what the printer last reported; with `reports` false, the printer is connected through the stub agent, which reports nothing, and they are not the printer's. A printer no agent reports for (the Device tab connected through the stub agent, or not at all) whose print host reads the job itself, a Flashforge with its serial number and check code or an Elegoo Centauri Carbon 2, is asked over the network instead; the reply then has source `print_host`, host (`flashforge` or `elegoo_cc2`), name (the printer preset), model, online, state in the tab's words (IDLE, PREPARE, RUNNING, PAUSE, FINISH, FAILED, and BUSY for the printer's own work), `job_state` (idle, preparing, printing, pausing, paused, resuming, stopping, stopped, finished, busy, error, unknown), `printer_state` (the printer's own), percent, `elapsed_seconds`, `remaining_seconds`, layer, `total_layers`, file, `active_slot` (the slot feeding the nozzle, as printer_list_slots numbers it), errors and temperatures, null where the printer reports none. Refused then: `no_credentials`, and a read that failed: `unreachable`, `auth_failed`, `no_serial` or `bad_reply`.",
    "destructive": false,
    "examples": [
     {
@@ -6813,8 +6813,11 @@
    },
    "key": "printer_status",
    "listed": true,
-   "open_world": false,
-   "operations": [],
+   "open_world": true,
+   "operations": [
+    "host_job_target",
+    "read_host_job"
+   ],
    "read_only": true,
    "title": "Printer status"
   },
@@ -6972,7 +6975,7 @@
   },
   {
    "completion": "immediate",
-   "description": "Pause the print running on the printer the Device tab is connected to, as the tab's Pause button does. Refused: `no_printer_connected` with no printer connected, `printer_state`, naming the state, unless it is RUNNING. The printer's new state arrives when it reports: read it with `printer_status`. Reply: printer (its name), state (the state it was in) and sent. A replay sends the command again.",
+   "description": "Pause the print running on the printer the Device tab is connected to, as the tab's Pause button does. Refused: `no_printer_connected` with no printer connected, `printer_state`, naming the state, unless it is RUNNING. The printer's new state arrives when it reports: read it with `printer_status`. Reply: printer (its name), state (the state it was in) and sent. A printer no agent reports for whose print host reads the job (a Flashforge with its serial number and check code, an Elegoo Centauri Carbon 2) is commanded through its print host, its job read first: the reply adds source `print_host` and state is its `job_state`, and the command is refused `printer_state` where the job's state does not allow it, `not_sent` where the printer did not take it, `no_credentials`, or a failed read (`unreachable`, `auth_failed`, `no_serial`, `bad_reply`). A printer connected through the stub agent with a print host that reads no job is refused `printer_not_reporting`. A replay sends the command again.",
    "destructive": false,
    "examples": [
     {
@@ -7002,14 +7005,16 @@
    "listed": true,
    "open_world": true,
    "operations": [
-    "send_job_command"
+    "send_job_command",
+    "host_job_target",
+    "send_host_job_command"
    ],
    "read_only": false,
    "title": "Pause the print"
   },
   {
    "completion": "immediate",
-   "description": "Resume the paused print on the printer the Device tab is connected to, as the tab's Resume button does. Refused: `no_printer_connected` with no printer connected, `printer_state`, naming the state, unless it is PAUSE, and `resume_at_printer`, in the app's own sentence, for a job (such as laser processing) that resumes only at the printer. The printer's new state arrives when it reports: read it with `printer_status`. Reply: printer (its name), state (the state it was in) and sent. A replay sends the command again.",
+   "description": "Resume the paused print on the printer the Device tab is connected to, as the tab's Resume button does. Refused: `no_printer_connected` with no printer connected, `printer_state`, naming the state, unless it is PAUSE, and `resume_at_printer`, in the app's own sentence, for a job (such as laser processing) that resumes only at the printer. The printer's new state arrives when it reports: read it with `printer_status`. Reply: printer (its name), state (the state it was in) and sent. A printer no agent reports for whose print host reads the job (a Flashforge with its serial number and check code, an Elegoo Centauri Carbon 2) is commanded through its print host, its job read first: the reply adds source `print_host` and state is its `job_state`, and the command is refused `printer_state` where the job's state does not allow it, `not_sent` where the printer did not take it, `no_credentials`, or a failed read (`unreachable`, `auth_failed`, `no_serial`, `bad_reply`). A printer connected through the stub agent with a print host that reads no job is refused `printer_not_reporting`. A replay sends the command again.",
    "destructive": false,
    "examples": [
     {
@@ -7039,14 +7044,16 @@
    "listed": true,
    "open_world": true,
    "operations": [
-    "send_job_command"
+    "send_job_command",
+    "host_job_target",
+    "send_host_job_command"
    ],
    "read_only": false,
    "title": "Resume the print"
   },
   {
    "completion": "immediate",
-   "description": "Stop the print on the printer the Device tab is connected to, as the tab's Stop button does, but without its question \"Are you sure you want to stop this print?\": it asks nothing, and a stopped print cannot be resumed. Refused: `no_printer_connected` with no printer connected, `printer_state`, naming the state, unless it is RUNNING, PAUSE, PREPARE or SLICING. The printer's new state arrives when it reports: read it with `printer_status`. Reply: printer (its name), state (the state it was in) and sent. A replay sends the command again.",
+   "description": "Stop the print on the printer the Device tab is connected to, as the tab's Stop button does, but without its question \"Are you sure you want to stop this print?\": it asks nothing, and a stopped print cannot be resumed. Refused: `no_printer_connected` with no printer connected, `printer_state`, naming the state, unless it is RUNNING, PAUSE, PREPARE or SLICING. The printer's new state arrives when it reports: read it with `printer_status`. Reply: printer (its name), state (the state it was in) and sent. A printer no agent reports for whose print host reads the job (a Flashforge with its serial number and check code, an Elegoo Centauri Carbon 2) is commanded through its print host, its job read first: the reply adds source `print_host` and state is its `job_state`, and the command is refused `printer_state` where the job's state does not allow it, `not_sent` where the printer did not take it, `no_credentials`, or a failed read (`unreachable`, `auth_failed`, `no_serial`, `bad_reply`). A printer connected through the stub agent with a print host that reads no job is refused `printer_not_reporting`. A replay sends the command again.",
    "destructive": true,
    "examples": [
     {
@@ -7072,7 +7079,9 @@
    "listed": true,
    "open_world": true,
    "operations": [
-    "send_job_command"
+    "send_job_command",
+    "host_job_target",
+    "send_host_job_command"
    ],
    "read_only": false,
    "title": "Stop the print"
