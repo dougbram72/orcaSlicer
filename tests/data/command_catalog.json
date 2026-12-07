@@ -6820,6 +6820,158 @@
   },
   {
    "completion": "immediate",
+   "description": "Read the filament slots of the selected printer's print host, asking the printer, as its upload dialog reads them: a Flashforge printer's IFS material station (with its serial number and check code set, which the local API needs) or an Elegoo Centauri Carbon 2's CANVAS. Reply: kind (`flashforge_ifs` or `elegoo_canvas`), `material_station` (the Flashforge reports an IFS), slots, each with slot (the number `printer_upload`'s mapping takes, from 1), loaded, material and color, and for a CANVAS tray canvas, tray (from 1), active, connected, name and brand; and the current plate's filaments once it is sliced, each with filament (from 1, as the upload dialog numbers them), type, color and suggested_slot, the slot the upload dialog picks for it (null where none fits). The window does not redraw while the printer is asked. Refused: `no_print_host`, `no_credentials` (a Flashforge without its serial number and check code), `slots_not_offered` (a print host with no slots), and a read that failed: `unreachable`, `auth_failed` (the printer refused the access code or check code), `no_serial` (a CC2 whose serial number could not be read) or `bad_reply`, each with the host's message.",
+   "destructive": false,
+   "examples": [
+    {
+     "calls": [
+      {
+       "args": {},
+       "tool": "plate_slice"
+      },
+      {
+       "args": {},
+       "tool": "printer_list_slots"
+      }
+     ],
+     "title": "Read the printer's slots and the slots the plate's filaments would take"
+    }
+   ],
+   "group": "Printers and prints",
+   "guard": "inspect",
+   "has_own_action": false,
+   "idempotent": true,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {},
+    "type": "object"
+   },
+   "key": "printer_list_slots",
+   "listed": true,
+   "open_world": true,
+   "operations": [
+    "read_host_slots"
+   ],
+   "read_only": true,
+   "title": "Printer filament slots"
+  },
+  {
+   "completion": "immediate",
+   "description": "Upload a sliced plate to the selected printer's print host without its upload dialog, as the dialog's Upload, or Upload and Print with start_print, does with the answers given here: for a Flashforge printer with its serial number and check code (local API) or an ElegooLink printer. The slots are read from the printer and the mapping checked as the dialog checks it, then the upload is queued and followed to its end: it is a row of `app_state.uploads`, as a person's upload is, and the call waits until the row reads completed, error or cancelled (or the call is cancelled). A failed upload also opens the upload queue's error dialog, which `dialog_answer` closes. With start_print the printer starts printing once it has the file: make sure its plate is clear. Options, each defaulting as the dialog does on its first use: Flashforge leveling (true), time_lapse (false), use_ifs (true where the printer has an IFS and the printer preset has no manual filament change), flow_calibration (false); ElegooLink time_lapse (false) and leveling (heated bed leveling, false). Reply: upload (the row: id, state, progress, host, filename, error), mapping (the mapping sent, filament and slot from 1), `start_print`. Refused: `no_print_host`, `host_not_supported` (another kind of host: use `printer_send`), `no_such_plate`, `not_sliced`, the read failures `printer_list_slots` names, `no_material_station`, `mapping_not_offered` (a mapping for a host with no slots, or with the IFS off), `unmapped_filament`, `no_such_filament`, `no_such_slot`, `empty_slot`, `material_mismatch` (the slot's material does not take the filament's type), `upload_not_queued`.",
+   "destructive": false,
+   "examples": [
+    {
+     "calls": [
+      {
+       "args": {},
+       "tool": "plate_slice"
+      },
+      {
+       "args": {},
+       "tool": "printer_upload"
+      }
+     ],
+     "title": "Upload the sliced plate to the printer without printing"
+    },
+    {
+     "calls": [
+      {
+       "args": {},
+       "tool": "printer_list_slots"
+      },
+      {
+       "args": {
+        "leveling": false,
+        "mapping": [
+         {
+          "filament": 1,
+          "slot": 3
+         }
+        ],
+        "start_print": true
+       },
+       "tool": "printer_upload"
+      }
+     ],
+     "title": "Print filament 1 from slot 3, without leveling"
+    }
+   ],
+   "group": "Printers and prints",
+   "guard": "mutate",
+   "has_own_action": false,
+   "idempotent": false,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "filename": {
+      "description": "The file name on the printer. Default: the name the upload dialog offers.",
+      "type": "string"
+     },
+     "flow_calibration": {
+      "description": "Flashforge: flow calibration before printing.",
+      "type": "boolean"
+     },
+     "leveling": {
+      "description": "Flashforge: Leveling before print; ElegooLink: Heated Bed Leveling.",
+      "type": "boolean"
+     },
+     "mapping": {
+      "description": "The plate's filaments onto the printer's slots. Default: the slots the upload dialog picks (printer_list_slots' suggested_slot). On a Flashforge with the IFS in use every filament the plate uses needs a loaded slot of its material; on a CANVAS a filament left out is the printer's to choose.",
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "filament": {
+         "description": "The plate's filament, from 1.",
+         "minimum": 1,
+         "type": "integer"
+        },
+        "slot": {
+         "description": "The slot, as printer_list_slots numbers it.",
+         "minimum": 1,
+         "type": "integer"
+        }
+       },
+       "required": [
+        "filament",
+        "slot"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "plates": {
+      "description": "\"current\" (default) or a plate index, which is selected first.",
+      "type": [
+       "string",
+       "integer"
+      ]
+     },
+     "start_print": {
+      "description": "Start printing once the printer has the file, as Upload and Print. Default false.",
+      "type": "boolean"
+     },
+     "time_lapse": {
+      "description": "Record a time-lapse.",
+      "type": "boolean"
+     },
+     "use_ifs": {
+      "description": "Flashforge: print from the IFS material station.",
+      "type": "boolean"
+     }
+    },
+    "type": "object"
+   },
+   "key": "printer_upload",
+   "listed": true,
+   "open_world": true,
+   "operations": [
+    "upload_to_host"
+   ],
+   "read_only": false,
+   "title": "Upload to the print host"
+  },
+  {
+   "completion": "immediate",
    "description": "Pause the print running on the printer the Device tab is connected to, as the tab's Pause button does. Refused: `no_printer_connected` with no printer connected, `printer_state`, naming the state, unless it is RUNNING. The printer's new state arrives when it reports: read it with `printer_status`. Reply: printer (its name), state (the state it was in) and sent. A replay sends the command again.",
    "destructive": false,
    "examples": [

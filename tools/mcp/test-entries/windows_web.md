@@ -544,6 +544,70 @@ check below passes.
 **Strength:** Strong — row states, progress, the file name, the print flag and the exported steps are checked
 exactly against an independent stub, and each refusal by its code with the uploads and dialogs read back.
 
+## `test_printer_upload`
+`test_printer_upload.py` · Python
+
+**Tests:** `printer_list_slots` and `printer_upload`, the upload dialog's work without the dialog, against a stub of the
+Flashforge local API inside the test process, on the Flashforge AD5X 0.4 nozzle; and their refusals on a host with no
+slots. It covers:
+- The refusals before any request: no address, a Flashforge without its serial number and check code, an OctoPrint
+  host, a plate not sliced.
+- The stub's slots read back as the printer numbers them, and the slot the dialog would pick for the plate's filament.
+- Every mapping the Flashforge dialog refuses, refused by its code, with nothing queued.
+- An upload without printing: its row of `app_state.uploads`, and the request the stub got.
+- The read's failures as ids: the check code refused, nothing listening.
+
+**Starts from:** The AD5X installed with `printer_install` (`{vendor: "Flashforge", model: "Flashforge AD5X",
+nozzles: ["0.4"]}`) when `preset_list` does not list it installed, then `start(client, AD5X, process: "0.20mm Standard
+@FF AD5X", filaments: ["Generic PLA @Flashforge"])`. The print-host values (`host_type` `flashforge`, `print_host`,
+`flashforge_serial_number`, `printhost_apikey`) are set by the test as unsaved changes; the serial number and check
+code are the test's own, which only the stub knows. The Flashforge host reaches its local API on port 8898 of the
+printer's address (`Flashforge::make_http_url()`), so the stub listens on 127.0.0.1:8898: where that port is taken the
+test prints `SKIP` and exits 0 having checked nothing.
+
+**Leaves:** The AD5X installed, with Flashforge's profiles and the filaments `printer_install` installs with it. The
+Klipper printer selected again with `start()`, its `host_type` `octoprint` and `print_host` `127.0.0.1:1` unsaved;
+the next `start()` discards them. One more row in the upload queue (`app_state.uploads`), completed. Nothing reaches
+a real printer: every address is the loopback.
+
+**Decides by:** Exits 1 when a check prints FAIL or on an uncaught exception. Every refusal is asserted by its code
+with `checks.py`'s `refused`.
+- Start: `start()` returns the AD5X, `0.20mm Standard @FF AD5X` and `[Generic PLA @Flashforge]`.
+- No address (`print_host` empty): `printer_list_slots` and `printer_upload` are refused `no_print_host`.
+- `print_host` `127.0.0.1`, no serial number or check code: `printer_list_slots` is refused `no_credentials`,
+  `printer_upload` `host_not_supported` (the legacy Flashforge protocol has no dialog-free upload).
+- With the stub's serial number and check code:
+  - `printer_list_slots` replies `kind` `flashforge_ifs`, `material_station` true, and `slots` whose `(slot, loaded,
+    material, color)` equal the stub's four exactly; `filaments` is `[]` before slicing.
+  - After `object_add_handy_model {model: "orca_cube"}`, `printer_upload` is refused `not_sliced`.
+  - After `plate_slice`, `filaments` holds one entry: filament 1, type `PLA`, `suggested_slot` 1 or 2 (the two PLA
+    slots; which one depends on the slot colour the baseline gives filament 1).
+  - `printer_upload` with each mapping is refused by the code: filament 1 to slot 3 (PETG) `material_mismatch`, to
+    slot 4 (empty) `empty_slot`, to slot 9 `no_such_slot`; a second entry for filament 2 `no_such_filament`; `[]`
+    `unmapped_filament`; a mapping with `use_ifs` false `mapping_not_offered`. Afterwards `app_state.uploads` has as
+    many rows as at the start and the stub got no upload.
+  - `printer_upload {filename: "mcp_upload.gcode.3mf", leveling: false, mapping: [{filament: 1, slot: 2}]}`, followed
+    to its result: `upload.state` `completed`, `upload.id` one more than the rows at the start; `mapping` is exactly
+    `[{filament: 1, slot: 2}]` and `start_print` false. The stub's request carries `printNow` `false`,
+    `levelingBeforePrint` `false`, `useMatlStation` `true`, `gcodeToolCnt` `1`, and `materialMappings` decoding to one
+    entry with `toolId` 0 and `slotId` 2. `dialogs()` is empty.
+  - The stub answering the `detail` request with code 1: `printer_list_slots` is refused `auth_failed`.
+- The stub stopped: `printer_list_slots` is refused `unreachable`, and `dialogs()` is empty.
+- The Klipper printer with an OctoPrint address: `printer_list_slots` is refused `slots_not_offered`, `printer_upload`
+  `host_not_supported`.
+
+**Not checked:**
+- An Elegoo CC2's CANVAS: its read is an MQTT session on port 1883 after a UDP discovery on port 52700, which the test
+  has no stub for. Its mapping, checks and upload options are the Catch2 cases `[SlotMapping]` in
+  `tests/slic3rutils/test_printhost.cpp`; the read was checked by hand against a printer.
+- `start_print` true: the stub would only see `printNow` `true`. Starting a print on a real printer is the maintainer's
+  to check.
+- The uploaded file's content, and the file name the stub got.
+- The `leveling`, `time_lapse` and `flow_calibration` defaults: only `leveling` false is sent and checked.
+
+**Strength:** Partial — the read, the refusals and the request the host sends are checked exactly against an independent
+stub, but the CC2's path and a started print are not.
+
 ## `test_web_ui`
 `test_web_ui.py` · Python
 

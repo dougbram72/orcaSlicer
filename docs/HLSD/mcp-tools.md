@@ -283,6 +283,8 @@ with the same preference. `filament_sync_ams` refuses a printer of another model
 | `print_start` | Open the dialog the Print button's Print plate, or Print all, opens for the selected printer | `plates`: an index, `"current"`, `"all"` |
 | `printer_send` | Open the dialog the Print button's Send opens: a Bambu printer's storage dialog, or the print host's upload dialog | `plates` |
 | `printer_test_host` | Ask the printer's print host whether it answers, as the connection dialog's Test button does |  |
+| `printer_list_slots` | The filament slots of a Flashforge IFS or an Elegoo CANVAS, read from the printer, and the slot each of the plate's filaments would take |  |
+| `printer_upload` | Upload a sliced plate to a Flashforge (local API) or ElegooLink print host without its upload dialog | `plates`, `filename`, `start_print`, `mapping`, `leveling`, `time_lapse`, `use_ifs`, `flow_calibration` |
 | `printer_status` | What the Device tab shows of the printer it is connected to: state, progress, layers, the file, temperatures |  |
 | `print_pause` | Pause that printer's print, as the Device tab's Pause does |  |
 | `print_resume` | Resume its paused print, as the tab's Resume does |  |
@@ -738,6 +740,32 @@ only at the printer (`resume_at_printer`, in the app's own sentence). The printe
 reports, and `printer_status` reads it. `printer_test_host` asks the print host whether it answers, with the
 connection settings as they stand; a cloud host that wants a login is a failed test with the host's message, since
 logging in stays in the printer's connection dialog.
+
+### Uploading without the dialog
+
+The upload dialogs of a Flashforge printer on its local API (its serial number and check code set) and of an
+ElegooLink printer carry more than a file name: the printer's options and, on a printer that feeds several
+filaments, which of its slots each of the plate's filaments prints from. `printer_list_slots` and `printer_upload` do
+that dialog's work from arguments, so an agent sends without answering a dialog it can only partly read (the IFS
+mapping is drawn, not made of widgets). Both reach the dialogs' own code: the hosts read the slots
+(`Flashforge::fetch_material_slots()`, `ElegooLink::fetch_canvas_trays()`), `PrintHostSlots.hpp` holds the automatic
+mapping, the checks and the upload options the dialogs build their `extendedInfo()` from, and the upload is
+`Plater::send_gcode_legacy()` given the dialog's answers, so it is queued and runs as a person's upload does.
+
+`printer_list_slots` asks the printer, on the UI thread as the dialog does. A slot is numbered as `printer_upload`'s
+mapping takes it, from 1: a Flashforge slot by the id the printer gives it, a CANVAS tray by its place in the list.
+Filaments are numbered from 1, as the dialogs label them. With the plate sliced, the reply also gives each of its
+filaments and the slot the dialog would pick for it. A read that fails is refused with why, as an id: `unreachable`,
+`auth_failed` (the printer refused the access code, an MQTT CONNACK of 4 or 5 on a CC2, or a reply with a non-zero
+code to the Flashforge `detail` request, which carries only the serial number and check code), `no_serial`,
+`bad_reply`, and `no_credentials` for a Flashforge without its serial number and check code.
+
+`printer_upload` needs the plate sliced and ready to print. The mapping defaults to the dialog's automatic one and is
+checked as the Flashforge dialog checks before it closes: with the IFS in use every filament needs a loaded slot whose
+material family (`normalize_slot_material()`) is the filament's. A CANVAS mapping may leave a filament out, which the
+printer then chooses. The options default to what the dialogs show on their first use, not to what a person last
+chose, so a call means the same on every machine. The call waits for its row of `app_state.uploads` to end and
+replies with it. `start_print` starts a print on the printer.
 
 ### Every action and the call it makes
 

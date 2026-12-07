@@ -2061,6 +2061,7 @@ const std::set<std::string> kOperations = {
     "set_preferences",    "set_plugin_enabled",   "uninstall_plugin",     "reload_plugin",    "start_plugin_refresh",
     "reorder_objects",    "sync_filaments_from_ams", "open_gizmo",           "cut_object",
     "lay_on_face",        "set_brim_ears",        "test_print_host",      "send_job_command",
+    "read_host_slots",    "upload_to_host",
 };
 
 // What an exception is, so that the reason reads the same for every entry of a kind.

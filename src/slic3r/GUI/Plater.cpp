@@ -22132,17 +22132,59 @@ void Plater::reslice_SLA_until_step(SLAPrintObjectStep step, const ModelObject &
     // and let the background processing start.
     this->p->restart_background_process(state | priv::UPDATE_BACKGROUND_PROCESS_FORCE_RESTART);
 }
-void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn)
+std::vector<FilamentInfo> Plater::plate_send_filaments(int plate_idx)
+{
+    const int resolved_plate_idx = plate_idx == PLATE_CURRENT_IDX ? get_partplate_list().get_curr_plate_index() : plate_idx;
+
+    std::vector<FilamentInfo> filaments;
+    PlateDataPtrs             plate_data_list;
+    p->partplate_list.store_to_3mf_structure(plate_data_list, true, plate_idx);
+    PlateData* selected_plate_data = (resolved_plate_idx >= 0 && resolved_plate_idx < static_cast<int>(plate_data_list.size())) ?
+                                         plate_data_list[resolved_plate_idx] :
+                                         nullptr;
+    if (selected_plate_data == nullptr && !plate_data_list.empty())
+        selected_plate_data = plate_data_list.front();
+    if (selected_plate_data != nullptr)
+        filaments = selected_plate_data->slice_filaments_info;
+    release_PlateData_list(plate_data_list);
+    if (filaments.empty())
+        if (PartPlate* plate = get_partplate_list().get_plate(resolved_plate_idx); plate != nullptr)
+            filaments = plate->get_slice_filaments_info();
+
+    DynamicPrintConfig cfg             = wxGetApp().preset_bundle->full_config();
+    const auto*        filament_color  = dynamic_cast<const ConfigOptionStrings*>(cfg.option("filament_colour"));
+    const auto*        filament_id_opt = dynamic_cast<const ConfigOptionStrings*>(cfg.option("filament_ids"));
+    for (auto& filament : filaments) {
+        if (filament.id < 0)
+            continue;
+        std::string display_filament_type;
+        try {
+            filament.type = cfg.get_filament_type(display_filament_type, filament.id);
+        } catch (...) {
+        }
+        if (filament.type.empty())
+            filament.type = display_filament_type;
+        if (filament.type.empty())
+            filament.type = "Unknown";
+        filament.filament_id = filament_id_opt ? filament_id_opt->get_at(static_cast<size_t>(filament.id)) : "";
+        filament.color       = filament_color ? filament_color->get_at(static_cast<size_t>(filament.id)) : "#FFFFFF";
+        if (filament.color.empty())
+            filament.color = "#FFFFFF";
+    }
+    return filaments;
+}
+
+bool Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn, const HostUploadAnswers* answers)
 {
     // if physical_printer is selected, send gcode for this printer
     // DynamicPrintConfig* physical_printer_config = wxGetApp().preset_bundle->physical_printers.get_selected_printer_config();
     DynamicPrintConfig* physical_printer_config = &Slic3r::GUI::wxGetApp().preset_bundle->printers.get_edited_preset().config;
     if (! physical_printer_config || p->model.objects.empty())
-        return;
+        return false;
 
     PrintHostJob upload_job(physical_printer_config);
     if (upload_job.empty())
-        return;
+        return false;
 
     // Orca: the use_3mf printer option makes us send a .gcode.3mf to the printer
     const auto* use_3mf_opt = physical_printer_config->option<ConfigOptionBool>("use_3mf");
@@ -22159,16 +22201,16 @@ void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn)
         // Also if there is something wrong with the current configuration, a pop-up dialog will be shown and the export will not be performed.
         unsigned int state = this->p->update_restart_background_process(false, false);
         if (state & priv::UPDATE_BACKGROUND_PROCESS_INVALID)
-            return;
+            return false;
         default_output_file = this->p->background_process.output_filepath_for_project(
             into_path(this->p->get_project_filename(".3mf")));
     } catch (const Slic3r::PlaceholderParserError& ex) {
         // Show the error with monospaced font.
         show_error(this, ex.what(), true);
-        return;
+        return false;
     } catch (const std::exception& ex) {
         show_error(this, ex.what(), false);
-        return;
+        return false;
     }
     default_output_file = fs::path(Slic3r::fold_utf8_to_ascii(default_output_file.string()));
     if (use_3mf) {
@@ -22176,195 +22218,129 @@ void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn)
         default_output_file.replace_extension(".gcode.3mf");
     }
 
-    // Repetier specific: Query the server for the list of file groups.
-    wxArrayString groups;
-    {
-        wxBusyCursor wait;
-        upload_job.printhost->get_groups(groups);
-    }
-
-    // PrusaLink specific: Query the server for the list of file groups.
-    wxArrayString storage_paths;
-    wxArrayString storage_names;
-    {
-        wxBusyCursor wait;
-        try {
-            upload_job.printhost->get_storage(storage_paths, storage_names);
-        } catch (const Slic3r::IOError& ex) {
-            show_error(this, ex.what(), false);
-            return;
-        }
-    }
-
-    {
-        auto        preset_bundle = wxGetApp().preset_bundle;
-        auto        config        = get_app_config();
-
-        const auto host_type_opt        = physical_printer_config->option<ConfigOptionEnum<PrintHostType>>("host_type");
-        const auto host_type            = host_type_opt != nullptr ? host_type_opt->value : htElegooLink;
-        const auto* ff_serial_opt       = physical_printer_config->option<ConfigOptionString>("flashforge_serial_number");
-        const auto* ff_code_opt         = physical_printer_config->option<ConfigOptionString>("printhost_apikey");
-        const bool flashforge_local_api = host_type == htFlashforge && ff_serial_opt != nullptr && !ff_serial_opt->value.empty() &&
-                                          ff_code_opt != nullptr && !ff_code_opt->value.empty();
-
-        std::unique_ptr<PrintHostSendDialog> pDlg;
-        if (host_type == htElegooLink) {
-            bool                          cc2 = false;
-            std::vector<ElegooCanvasTray> trays;
-            std::vector<FilamentInfo>     project_filaments;
-            std::string                   canvas_status;
-            if (auto* elegoo_host = dynamic_cast<ElegooLink*>(upload_job.printhost.get())) {
-                cc2 = elegoo_host->is_cc2();
-                if (cc2) {
-                    {
-                        wxBusyCursor wait;
-                        wxString     msg;
-                        if (!elegoo_host->fetch_canvas_trays(trays, msg) && !msg.empty())
-                            canvas_status = into_u8(msg);
-                    }
-
-                    PlateDataPtrs      plate_data_list;
-                    DynamicPrintConfig cfg             = wxGetApp().preset_bundle->full_config();
-                    const auto*        filament_color  = dynamic_cast<const ConfigOptionStrings*>(cfg.option("filament_colour"));
-                    const auto*        filament_id_opt = dynamic_cast<const ConfigOptionStrings*>(cfg.option("filament_ids"));
-                    p->partplate_list.store_to_3mf_structure(plate_data_list, true, plate_idx);
-                    PlateData* selected_plate_data = (resolved_plate_idx >= 0 && resolved_plate_idx < static_cast<int>(plate_data_list.size()))
-                                                         ? plate_data_list[resolved_plate_idx]
-                                                         : nullptr;
-                    if (selected_plate_data == nullptr && !plate_data_list.empty())
-                        selected_plate_data = plate_data_list.front();
-                    if (selected_plate_data != nullptr)
-                        project_filaments = selected_plate_data->slice_filaments_info;
-                    if (project_filaments.empty()) {
-                        if (PartPlate* plate = get_partplate_list().get_plate(resolved_plate_idx); plate != nullptr)
-                            project_filaments = plate->get_slice_filaments_info();
-                    }
-                    for (auto& filament : project_filaments) {
-                        if (filament.id < 0)
-                            continue;
-                        std::string display_filament_type;
-                        try {
-                            filament.type = cfg.get_filament_type(display_filament_type, filament.id);
-                        } catch (...) {
-                        }
-                        if (filament.type.empty())
-                            filament.type = display_filament_type;
-                        if (filament.type.empty())
-                            filament.type = "Unknown";
-                        filament.filament_id = filament_id_opt ? filament_id_opt->get_at(static_cast<size_t>(filament.id)) : "";
-                        filament.color       = filament_color ? filament_color->get_at(static_cast<size_t>(filament.id)) : "#FFFFFF";
-                        if (filament.color.empty())
-                            filament.color = "#FFFFFF";
-                    }
-                    release_PlateData_list(plate_data_list);
-                }
-            }
-            pDlg = std::make_unique<ElegooPrintHostSendDialog>(default_output_file, upload_job.printhost->get_post_upload_actions(), groups,
-                                                               storage_paths, storage_names,
-                                                               config->get_bool("open_device_tab_post_upload"), cc2, std::move(trays),
-                                                               std::move(project_filaments), std::move(canvas_status));
-        } else if (host_type == htCrealityPrint) {
-            pDlg = std::make_unique<CrealityPrintHostSendDialog>(default_output_file, upload_job.printhost->get_post_upload_actions(), groups,
-                                                                 storage_paths, storage_names,
-                                                                 config->get_bool("open_device_tab_post_upload"),
-                                                                 upload_job.printhost.get());
-        } else if (flashforge_local_api) {
-            auto* flashforge_host = dynamic_cast<Flashforge*>(upload_job.printhost.get());
-            if (flashforge_host == nullptr) {
-                show_error(this, _L("Flashforge host is not available."), false);
-                return;
-            }
-
-            std::vector<FlashforgeMaterialSlot> slots;
-            bool                                supports_material_station = false;
-            {
-                wxBusyCursor wait;
-                wxString     msg;
-                if (!flashforge_host->fetch_material_slots(slots, &supports_material_station, msg)) {
-                    show_error(this, msg.empty() ? _L("Unable to log in to the Flashforge printer.") : msg, false);
-                    return;
-                }
-            }
-
-            std::vector<FilamentInfo> project_filaments;
-            PlateDataPtrs               plate_data_list;
-            DynamicPrintConfig          cfg                 = wxGetApp().preset_bundle->full_config();
-            const auto*                 filament_color      = dynamic_cast<const ConfigOptionStrings*>(cfg.option("filament_colour"));
-            const auto*                 filament_id_opt     = dynamic_cast<const ConfigOptionStrings*>(cfg.option("filament_ids"));
-            auto enrich_project_filaments = [&](std::vector<FilamentInfo>& filaments) {
-                for (auto& filament : filaments) {
-                    if (filament.id < 0)
-                        continue;
-
-                    std::string display_filament_type;
-                    try {
-                        filament.type = cfg.get_filament_type(display_filament_type, filament.id);
-                    } catch (...) {
-                    }
-
-                    if (filament.type.empty())
-                        filament.type = display_filament_type;
-                    if (filament.type.empty())
-                        filament.type = "Unknown";
-
-                    filament.filament_id = filament_id_opt ? filament_id_opt->get_at(static_cast<size_t>(filament.id)) : "";
-                    filament.color       = filament_color ? filament_color->get_at(static_cast<size_t>(filament.id)) : "#FFFFFF";
-                    if (filament.color.empty())
-                        filament.color = "#FFFFFF";
-                }
-            };
-
-            p->partplate_list.store_to_3mf_structure(plate_data_list, true, plate_idx);
-            PlateData* selected_plate_data = (resolved_plate_idx >= 0 && resolved_plate_idx < static_cast<int>(plate_data_list.size())) ? plate_data_list[resolved_plate_idx] : nullptr;
-            if (selected_plate_data == nullptr && !plate_data_list.empty())
-                selected_plate_data = plate_data_list.front();
-
-            if (selected_plate_data != nullptr)
-                project_filaments = selected_plate_data->slice_filaments_info;
-
-            if (project_filaments.empty()) {
-                if (PartPlate* plate = get_partplate_list().get_plate(resolved_plate_idx); plate != nullptr)
-                    project_filaments = plate->get_slice_filaments_info();
-            }
-
-            if (!project_filaments.empty())
-                enrich_project_filaments(project_filaments);
-            release_PlateData_list(plate_data_list);
-
-            pDlg = std::make_unique<FlashforgePrintHostSendDialog>(default_output_file, upload_job.printhost->get_post_upload_actions(), groups,
-                                                                   storage_paths, storage_names,
-                                                                   config->get_bool("open_device_tab_post_upload"),
-                                                                   flashforge_host,
-                                                                   supports_material_station,
-                                                                   std::move(slots),
-                                                                   project_filaments,
-                                                                   cfg.opt_bool("manual_filament_change"));
-        } else {
-            pDlg = std::make_unique<PrintHostSendDialog>(default_output_file, upload_job.printhost->get_post_upload_actions(), groups,
-                                                         storage_paths, storage_names, config->get_bool("open_device_tab_post_upload"));
-        }
-
-        pDlg->init();
-        if (pDlg->ShowModal() != wxID_OK) {
-            return;
-        }
-
-        config->set_bool("open_device_tab_post_upload", pDlg->switch_to_device_tab());
-        // PrintHostUpload upload_data;
-        upload_job.switch_to_device_tab    = pDlg->switch_to_device_tab();
-        upload_job.upload_data.upload_path = pDlg->filename();
-        upload_job.upload_data.post_action = pDlg->post_action();
-        upload_job.upload_data.group       = pDlg->group();
-        upload_job.upload_data.storage     = pDlg->storage();
-        upload_job.upload_data.extended_info = pDlg->extendedInfo();
-        // Orca: gcode inside a .gcode.3mf is index-coded (Metadata/plate_<N>.gcode) and a bundle may
-        // carry several of them, so the upload must name which plate to print via a 1-based plateindex.
-        // Even a single-plate bundle needs it, since its gcode entry is still indexed. The host upload
-        // forwards the field and servers that don't use it ignore it. "All plates" points at the
-        // current plate — the bundle still carries every plate's gcode.
+    if (answers != nullptr) {
+        // A caller that answers for the dialog: the upload as the dialog's OK would queue it, without asking the host for
+        // groups or storage, which only Repetier and PrusaLink offer.
+        upload_job.switch_to_device_tab      = false;
+        upload_job.upload_data.upload_path   = answers->filename.empty() ? default_output_file : fs::path(answers->filename);
+        upload_job.upload_data.post_action   = answers->start_print ? PrintHostPostUploadAction::StartPrint : PrintHostPostUploadAction::None;
+        upload_job.upload_data.extended_info = answers->extended_info;
         if (use_3mf) {
             const int plateindex = (plate_idx == PLATE_ALL_IDX ? get_partplate_list().get_curr_plate_index() : resolved_plate_idx) + 1;
             upload_job.upload_data.extended_info["plateindex"] = std::to_string(plateindex);
+        }
+    } else {
+        // Repetier specific: Query the server for the list of file groups.
+        wxArrayString groups;
+        {
+            wxBusyCursor wait;
+            upload_job.printhost->get_groups(groups);
+        }
+
+        // PrusaLink specific: Query the server for the list of file groups.
+        wxArrayString storage_paths;
+        wxArrayString storage_names;
+        {
+            wxBusyCursor wait;
+            try {
+                upload_job.printhost->get_storage(storage_paths, storage_names);
+            } catch (const Slic3r::IOError& ex) {
+                show_error(this, ex.what(), false);
+                return false;
+            }
+        }
+
+        {
+            auto        config        = get_app_config();
+
+            const auto host_type_opt        = physical_printer_config->option<ConfigOptionEnum<PrintHostType>>("host_type");
+            const auto host_type            = host_type_opt != nullptr ? host_type_opt->value : htElegooLink;
+            const auto* ff_serial_opt       = physical_printer_config->option<ConfigOptionString>("flashforge_serial_number");
+            const auto* ff_code_opt         = physical_printer_config->option<ConfigOptionString>("printhost_apikey");
+            const bool flashforge_local_api = host_type == htFlashforge && ff_serial_opt != nullptr && !ff_serial_opt->value.empty() &&
+                                              ff_code_opt != nullptr && !ff_code_opt->value.empty();
+
+            std::unique_ptr<PrintHostSendDialog> pDlg;
+            if (host_type == htElegooLink) {
+                bool                          cc2 = false;
+                std::vector<ElegooCanvasTray> trays;
+                std::vector<FilamentInfo>     project_filaments;
+                std::string                   canvas_status;
+                if (auto* elegoo_host = dynamic_cast<ElegooLink*>(upload_job.printhost.get())) {
+                    cc2 = elegoo_host->is_cc2();
+                    if (cc2) {
+                        {
+                            wxBusyCursor wait;
+                            wxString     msg;
+                            if (!elegoo_host->fetch_canvas_trays(trays, msg) && !msg.empty())
+                                canvas_status = into_u8(msg);
+                        }
+                        project_filaments = plate_send_filaments(plate_idx);
+                    }
+                }
+                pDlg = std::make_unique<ElegooPrintHostSendDialog>(default_output_file, upload_job.printhost->get_post_upload_actions(), groups,
+                                                                   storage_paths, storage_names,
+                                                                   config->get_bool("open_device_tab_post_upload"), cc2, std::move(trays),
+                                                                   std::move(project_filaments), std::move(canvas_status));
+            } else if (host_type == htCrealityPrint) {
+                pDlg = std::make_unique<CrealityPrintHostSendDialog>(default_output_file, upload_job.printhost->get_post_upload_actions(), groups,
+                                                                     storage_paths, storage_names,
+                                                                     config->get_bool("open_device_tab_post_upload"),
+                                                                     upload_job.printhost.get());
+            } else if (flashforge_local_api) {
+                auto* flashforge_host = dynamic_cast<Flashforge*>(upload_job.printhost.get());
+                if (flashforge_host == nullptr) {
+                    show_error(this, _L("Flashforge host is not available."), false);
+                    return false;
+                }
+
+                std::vector<FlashforgeMaterialSlot> slots;
+                bool                                supports_material_station = false;
+                {
+                    wxBusyCursor wait;
+                    wxString     msg;
+                    if (!flashforge_host->fetch_material_slots(slots, &supports_material_station, msg)) {
+                        show_error(this, msg.empty() ? _L("Unable to log in to the Flashforge printer.") : msg, false);
+                        return false;
+                    }
+                }
+
+                const DynamicPrintConfig cfg = wxGetApp().preset_bundle->full_config();
+                pDlg = std::make_unique<FlashforgePrintHostSendDialog>(default_output_file, upload_job.printhost->get_post_upload_actions(), groups,
+                                                                       storage_paths, storage_names,
+                                                                       config->get_bool("open_device_tab_post_upload"),
+                                                                       flashforge_host,
+                                                                       supports_material_station,
+                                                                       std::move(slots),
+                                                                       plate_send_filaments(plate_idx),
+                                                                       cfg.opt_bool("manual_filament_change"));
+            } else {
+                pDlg = std::make_unique<PrintHostSendDialog>(default_output_file, upload_job.printhost->get_post_upload_actions(), groups,
+                                                             storage_paths, storage_names, config->get_bool("open_device_tab_post_upload"));
+            }
+
+            pDlg->init();
+            if (pDlg->ShowModal() != wxID_OK) {
+                return false;
+            }
+
+            config->set_bool("open_device_tab_post_upload", pDlg->switch_to_device_tab());
+            // PrintHostUpload upload_data;
+            upload_job.switch_to_device_tab    = pDlg->switch_to_device_tab();
+            upload_job.upload_data.upload_path = pDlg->filename();
+            upload_job.upload_data.post_action = pDlg->post_action();
+            upload_job.upload_data.group       = pDlg->group();
+            upload_job.upload_data.storage     = pDlg->storage();
+            upload_job.upload_data.extended_info = pDlg->extendedInfo();
+            // Orca: gcode inside a .gcode.3mf is index-coded (Metadata/plate_<N>.gcode) and a bundle may
+            // carry several of them, so the upload must name which plate to print via a 1-based plateindex.
+            // Even a single-plate bundle needs it, since its gcode entry is still indexed. The host upload
+            // forwards the field and servers that don't use it ignore it. "All plates" points at the
+            // current plate — the bundle still carries every plate's gcode.
+            if (use_3mf) {
+                const int plateindex = (plate_idx == PLATE_ALL_IDX ? get_partplate_list().get_curr_plate_index() : resolved_plate_idx) + 1;
+                upload_job.upload_data.extended_info["plateindex"] = std::to_string(plateindex);
+            }
         }
     }
 
@@ -22372,7 +22348,7 @@ void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn)
     if (std::string(upload_job.printhost->get_name()) == "PrusaConnect" && upload_job.upload_data.post_action == PrintHostPostUploadAction::StartPrint) {
         GUI::MessageDialog dlg(nullptr, _L("Is the printer ready? Is the print sheet in place, empty and clean?"), _L("Upload and Print"), wxOK | wxCANCEL);
         if (dlg.ShowModal() != wxID_OK)
-            return;
+            return false;
     }
 
     if (use_3mf) {
@@ -22382,13 +22358,14 @@ void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn)
         if (result < 0) {
             wxString msg = _L("Abnormal print file data. Please slice again");
             show_error(this, msg, false);
-            return;
+            return false;
         }
 
         upload_job.upload_data.source_path = p->m_print_job_data._3mf_path;
     }
 
     p->export_gcode(fs::path(), false, std::move(upload_job));
+    return true;
 }
 int Plater::send_gcode(int plate_idx, Export3mfProgressFn proFn)
 {

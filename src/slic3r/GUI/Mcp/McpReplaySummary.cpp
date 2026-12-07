@@ -152,8 +152,9 @@ void flag_effects(Builder& b, const std::string& key, const json& args)
     if (one_of(key, {"preset_import", "preset_sync"}) || preset_bundle)
         b.flag(StepFlag::ChangesPresets);
     // Their dialogs print on a printer or send it a file, and the job commands pause, resume or stop its print;
-    // printer_test_host only asks the host whether it answers, and printer_status reads what the app holds.
-    if (one_of(key, {"print_start", "printer_send", "print_pause", "print_resume", "print_stop"}))
+    // printer_upload sends a file; printer_test_host and printer_list_slots only ask the host, and printer_status reads
+    // what the app holds.
+    if (one_of(key, {"print_start", "printer_send", "printer_upload", "print_pause", "print_resume", "print_stop"}))
         b.flag(StepFlag::SendsToPrinter);
 }
 
@@ -308,7 +309,7 @@ json describe_what(const std::string& tool, const json& args)
     };
     if (one_of(tool, {"preset_select", "preset_save", "preset_delete"}) && args.contains("name") && args["name"].is_string())
         return {{"kind", "preset"}, {"name", args["name"]}};
-    if (one_of(tool, {"plate_slice", "object_arrange", "print_start", "printer_send"}))
+    if (one_of(tool, {"plate_slice", "object_arrange", "print_start", "printer_send", "printer_upload"}))
         return {{"kind", "plates"}, {"plates", args.contains("plates") ? args["plates"] : json(tool == "object_arrange" ? "all" : "current")}};
     if (tool == "app_wait")
         return text("for");

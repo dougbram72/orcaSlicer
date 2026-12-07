@@ -4,7 +4,9 @@
 // printer, and printer_test_host asks the printer's print host whether it answers, as the Test button of its
 // connection dialog does. What is printed or sent is left to the dialog, which a client answers with the dialog
 // tools. printer_status reads what the Device tab shows of the printer it is connected to, and print_pause,
-// print_resume and print_stop send that printer the tab's job commands.
+// print_resume and print_stop send that printer the tab's job commands. printer_list_slots and printer_upload are the
+// upload dialog's work without the dialog, for the print hosts that feed several filaments (a Flashforge IFS, an
+// Elegoo CANVAS): the slots read from the printer, and an upload with the mapping and options given as arguments.
 
 #include "slic3r/GUI/Mcp/McpTools.hpp"
 #include "slic3r/GUI/CommandCatalog.hpp"
@@ -15,6 +17,15 @@
 #include "slic3r/GUI/Operations/InstallOps.hpp"
 #include "slic3r/GUI/Operations/Outcome.hpp"
 #include "slic3r/GUI/Operations/PrinterOps.hpp"
+#include "slic3r/GUI/GUI_App.hpp"
+#include "slic3r/GUI/MainFrame.hpp"
+#include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/PrintHostDialogs.hpp"
+#include "slic3r/Utils/ElegooCc2Protocol.hpp"
+#include "slic3r/Utils/Flashforge.hpp"
+#include "slic3r/Utils/PrintHostSlots.hpp"
+
+#include "libslic3r/ProjectTask.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -156,6 +167,68 @@ json plates_prop(const char* all)
     return {{"type", {"string", "integer"}},
             {"description", std::string("\"current\" (default), a plate index, which is selected first, or \"all\" for ") + all +
                                 ", where the Print button offers it."}};
+}
+
+const char* slots_kind_name(Ops::HostSlotsKind kind)
+{
+    switch (kind) {
+    case Ops::HostSlotsKind::FlashforgeIfs: return "flashforge_ifs";
+    case Ops::HostSlotsKind::ElegooCanvas: return "elegoo_canvas";
+    case Ops::HostSlotsKind::None: break;
+    }
+    return "none";
+}
+
+// A mapping as the tools write it: filament and slot both from 1, as the upload dialog numbers them. A CANVAS tray's
+// slot is its place in the slots printer_list_slots lists.
+json mapping_json(Ops::HostSlotsKind kind, const std::vector<SlotAssignment>& mapping)
+{
+    json out = json::array();
+    for (const SlotAssignment& entry : mapping)
+        out.push_back({{"filament", entry.tool + 1}, {"slot", kind == Ops::HostSlotsKind::ElegooCanvas ? entry.slot + 1 : entry.slot}});
+    return out;
+}
+
+json slots_json(const Ops::HostSlots& slots)
+{
+    json out = json::array();
+    if (slots.kind == Ops::HostSlotsKind::FlashforgeIfs)
+        for (const FlashforgeMaterialSlot& slot : slots.flashforge)
+            out.push_back({{"slot", slot.slot_id}, {"loaded", slot.has_filament}, {"material", slot.material_name}, {"color", slot.material_color}});
+    else
+        for (size_t i = 0; i < slots.canvas.size(); ++i) {
+            const ElegooCanvasTray& tray = slots.canvas[i];
+            out.push_back({{"slot", i + 1},
+                           {"canvas", tray.canvas_id},
+                           {"tray", tray.tray_id + 1},
+                           {"loaded", tray.status != 0},
+                           {"active", tray.status == 2},
+                           {"connected", tray.connected},
+                           {"material", tray.filament_type},
+                           {"name", tray.filament_name},
+                           {"brand", tray.brand},
+                           {"color", tray.filament_color}});
+        }
+    return out;
+}
+
+// The upload queue's row `row` as app_state.uploads lists it, or null while the queue has no such row. UI thread.
+json upload_row(size_t row)
+{
+    const PrintHostQueueDialog* queue = wxGetApp().mainframe->printhost_queue_dlg();
+    if (queue == nullptr || row >= queue->job_count())
+        return json();
+    const PrintHostQueueDialog::JobInfo job = queue->job_info(row);
+    json out{{"id", row + 1}, {"state", job.state}, {"progress", job.progress}, {"host", job.host}, {"filename", job.filename}};
+    if (!job.error.empty())
+        out["error"] = job.error;
+    return out;
+}
+
+std::optional<bool> arg_flag(const json& args, const char* key)
+{
+    const auto it = args.find(key);
+    return it != args.end() ? std::optional<bool>(it->get<bool>()) : std::nullopt;
 }
 
 } // namespace
@@ -416,6 +489,141 @@ void register_printer_tools(CommandCatalog& catalog)
     status.examples = json::parse(R"json([
         {"title": "Read the connected printer's state and temperatures", "calls": [{"tool": "printer_status", "args": {}}]}])json");
     catalog.add(std::move(status));
+
+    NativeCommand filaments = inspect_tool(
+        "printer_list_slots", L("Printer filament slots"),
+        "Read the filament slots of the selected printer's print host, asking the printer, as its upload dialog reads them: a "
+        "Flashforge printer's IFS material station (with its serial number and check code set, which the local API needs) or "
+        "an Elegoo Centauri Carbon 2's CANVAS. Reply: kind (`flashforge_ifs` or `elegoo_canvas`), `material_station` (the "
+        "Flashforge reports an IFS), slots, each with slot (the number `printer_upload`'s mapping takes, from 1), loaded, "
+        "material and color, and for a CANVAS tray canvas, tray (from 1), active, connected, name and brand; and the current "
+        "plate's filaments once it is sliced, each with filament (from 1, as the upload dialog numbers them), type, color and "
+        "suggested_slot, the slot the upload dialog picks for it (null where none fits). The window does not redraw while the "
+        "printer is asked. Refused: `no_print_host`, `no_credentials` (a Flashforge without its serial number and check code), "
+        "`slots_not_offered` (a print host with no slots), and a read that failed: `unreachable`, `auth_failed` (the printer "
+        "refused the access code or check code), `no_serial` (a CC2 whose serial number could not be read) or `bad_reply`, "
+        "each with the host's message.",
+        object_schema({}), [](const json&, ToolContext& ctx) {
+            return ToolResult::ok(ctx.run_ui([] {
+                const Ops::Outcome<Ops::HostSlots> read = Ops::read_host_slots();
+                if (!read)
+                    throw refused(read.refusal());
+                const Ops::HostSlots&           slots     = read.value();
+                const std::vector<FilamentInfo> filaments = wxGetApp().plater()->plate_send_filaments(-1);
+                json                            plate     = json::array();
+                for (const FilamentInfo& filament : filaments) {
+                    json suggested;
+                    if (slots.kind == Ops::HostSlotsKind::FlashforgeIfs) {
+                        if (const std::optional<int> slot = flashforge_auto_slot(slots.flashforge, filament))
+                            suggested = *slot;
+                    } else if (const int tray = cc2_auto_tray(slots.canvas, filament); tray >= 0)
+                        suggested = tray + 1;
+                    plate.push_back({{"filament", filament.id + 1}, {"type", filament.type}, {"color", filament.color}, {"suggested_slot", suggested}});
+                }
+                json out{{"kind", slots_kind_name(slots.kind)}, {"slots", slots_json(slots)}, {"filaments", std::move(plate)}};
+                if (slots.kind == Ops::HostSlotsKind::FlashforgeIfs)
+                    out["material_station"] = slots.material_station;
+                return out;
+            }));
+        });
+    // It asks the printer over the network.
+    filaments.open_world = true;
+    filaments.examples   = json::parse(R"json([
+        {"title": "Read the printer's slots and the slots the plate's filaments would take", "calls": [
+            {"tool": "plate_slice", "args": {}}, {"tool": "printer_list_slots", "args": {}}]}])json");
+    catalog.add(reaching({"read_host_slots"}, std::move(filaments)));
+
+    const json mapping_prop = {
+        {"type", "array"},
+        {"items", object_schema({{"filament", {{"type", "integer"}, {"minimum", 1}, {"description", "The plate's filament, from 1."}}},
+                                 {"slot", {{"type", "integer"}, {"minimum", 1}, {"description", "The slot, as printer_list_slots numbers it."}}}},
+                                {"filament", "slot"})},
+        {"description", "The plate's filaments onto the printer's slots. Default: the slots the upload dialog picks "
+                        "(printer_list_slots' suggested_slot). On a Flashforge with the IFS in use every filament the plate uses "
+                        "needs a loaded slot of its material; on a CANVAS a filament left out is the printer's to choose."}};
+    NativeCommand upload = mutate_tool(
+        "printer_upload", L("Upload to the print host"),
+        "Upload a sliced plate to the selected printer's print host without its upload dialog, as the dialog's Upload, or "
+        "Upload and Print with start_print, does with the answers given here: for a Flashforge printer with its serial number "
+        "and check code (local API) or an ElegooLink printer. The slots are read from the printer and the mapping checked as "
+        "the dialog checks it, then the upload is queued and followed to its end: it is a row of `app_state.uploads`, as a "
+        "person's upload is, and the call waits until the row reads completed, error or cancelled (or the call is "
+        "cancelled). A failed upload also opens the upload queue's error dialog, which `dialog_answer` closes. With start_print "
+        "the printer starts printing once it has the file: make sure its plate is clear. Options, each defaulting as the "
+        "dialog does on its first use: Flashforge leveling (true), time_lapse (false), use_ifs (true where the printer has an IFS "
+        "and the printer preset has no manual filament change), flow_calibration (false); ElegooLink time_lapse (false) and "
+        "leveling (heated bed leveling, false). Reply: upload (the row: id, state, progress, host, filename, error), mapping (the "
+        "mapping sent, filament and slot from 1), `start_print`. Refused: `no_print_host`, `host_not_supported` (another kind of "
+        "host: use `printer_send`), `no_such_plate`, `not_sliced`, the read failures `printer_list_slots` names, "
+        "`no_material_station`, `mapping_not_offered` (a mapping for a host with no slots, or with the IFS off), "
+        "`unmapped_filament`, `no_such_filament`, `no_such_slot`, `empty_slot`, `material_mismatch` (the slot's material does "
+        "not take the filament's type), `upload_not_queued`.",
+        object_schema({{"plates", {{"type", {"string", "integer"}},
+                                   {"description", "\"current\" (default) or a plate index, which is selected first."}}},
+                       {"filename", prop("string", "The file name on the printer. Default: the name the upload dialog offers.")},
+                       {"start_print", prop("boolean", "Start printing once the printer has the file, as Upload and Print. Default false.")},
+                       {"mapping", mapping_prop},
+                       {"leveling", prop("boolean", "Flashforge: Leveling before print; ElegooLink: Heated Bed Leveling.")},
+                       {"time_lapse", prop("boolean", "Record a time-lapse.")},
+                       {"use_ifs", prop("boolean", "Flashforge: print from the IFS material station.")},
+                       {"flow_calibration", prop("boolean", "Flashforge: flow calibration before printing.")}}),
+        [](const json& args, ToolContext& ctx) {
+            Ops::HostUploadArgs op;
+            if (const auto plates = args.find("plates"); plates != args.end()) {
+                if (plates->is_number_integer())
+                    op.plate = plates->get<int>();
+                else if (!plates->is_string() || plates->get<std::string>() != "current")
+                    throw ToolFailure("plates is \"current\" or a plate index");
+            }
+            op.filename         = arg_string(args, "filename");
+            op.start_print      = arg_flag(args, "start_print").value_or(false);
+            op.leveling         = arg_flag(args, "leveling");
+            op.time_lapse       = arg_flag(args, "time_lapse");
+            op.use_material_station = arg_flag(args, "use_ifs");
+            op.flow_calibration = arg_flag(args, "flow_calibration");
+            std::vector<std::pair<int, int>> named; // filament and slot from 1, as the call gives them
+            if (const auto mapping = args.find("mapping"); mapping != args.end())
+                for (const json& entry : *mapping)
+                    named.emplace_back(entry.at("filament").get<int>(), entry.at("slot").get<int>());
+            const bool has_mapping = args.contains("mapping");
+
+            json queued = ctx.run_ui([&] {
+                Ops::HostUploadArgs run = op;
+                if (has_mapping) {
+                    std::vector<SlotAssignment> mapping;
+                    for (const auto& [filament, slot] : named)
+                        mapping.push_back({filament - 1, slot});
+                    run.mapping = std::move(mapping);
+                }
+                Ops::Outcome<Ops::HostUploadQueued> done = Ops::upload_to_host(run);
+                if (!done)
+                    throw refused(done.refusal());
+                return json{{"row", done.value().queue_row},
+                            {"mapping", mapping_json(done.value().kind, done.value().mapping)}};
+            });
+            const size_t row   = queued.at("row").get<size_t>();
+            const json   ended = poll_until(
+                ctx,
+                [row] {
+                    json r = upload_row(row);
+                    if (r.is_null())
+                        return json();
+                    const std::string state = r.at("state").get<std::string>();
+                    return state == "completed" || state == "error" || state == "cancelled" ? r : json();
+                },
+                std::chrono::minutes(30), std::chrono::milliseconds(250));
+            json upload = ended.is_null() ? ctx.observe_ui([row] { return upload_row(row); }) : ended;
+            return ToolResult::ok({{"upload", std::move(upload)}, {"mapping", queued.at("mapping")}, {"start_print", op.start_print}});
+        });
+    // It uploads to the printer, and with start_print starts a print.
+    upload.open_world = true;
+    upload.examples   = json::parse(R"json([
+        {"title": "Upload the sliced plate to the printer without printing", "calls": [
+            {"tool": "plate_slice", "args": {}}, {"tool": "printer_upload", "args": {}}]},
+        {"title": "Print filament 1 from slot 3, without leveling", "calls": [
+            {"tool": "printer_list_slots", "args": {}},
+            {"tool": "printer_upload", "args": {"start_print": true, "leveling": false, "mapping": [{"filament": 1, "slot": 3}]}}]}])json");
+    catalog.add(reaching({"upload_to_host"}, std::move(upload)));
 
     catalog.add(job_command(
         "print_pause", L("Pause the print"), Ops::JobCommand::Pause,

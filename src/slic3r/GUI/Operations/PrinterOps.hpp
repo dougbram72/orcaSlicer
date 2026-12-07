@@ -3,6 +3,9 @@
 #include "Outcome.hpp"
 
 #include "slic3r/GUI/MainFrame.hpp"
+#include "slic3r/Utils/ElegooCc2Protocol.hpp"
+#include "slic3r/Utils/Flashforge.hpp"
+#include "slic3r/Utils/PrintHostSlots.hpp"
 
 #include <optional>
 #include <string>
@@ -68,6 +71,54 @@ struct HostTested
 // stops at the failed test, with the host's message. The UI waits while the host is asked. UI thread.
 // Refuses: what host_test_refusal() gives.
 Outcome<HostTested> test_print_host();
+
+// The kind of filament slots a print host feeds: none, a Flashforge printer's IFS material station (through the
+// local API, which needs the printer's serial number and check code), or an Elegoo Centauri Carbon 2's CANVAS.
+enum class HostSlotsKind { None, FlashforgeIfs, ElegooCanvas };
+
+struct HostSlots
+{
+    HostSlotsKind                       kind = HostSlotsKind::None;
+    bool                                material_station = false; // Flashforge: the printer reports an IFS
+    std::vector<FlashforgeMaterialSlot> flashforge;               // FlashforgeIfs
+    std::vector<ElegooCanvasTray>       canvas;                   // ElegooCanvas
+};
+// Reads the filament slots of the selected printer's print host, as its upload dialog reads them, asking the printer.
+// The UI waits while it is asked. UI thread.
+// Refuses: no_print_host, slots_not_offered (a host with no slots: neither a Flashforge with its serial number and check
+// code nor a CC2), and a failed read under its print_host_slots_failure_code() (no_credentials, unreachable,
+// auth_failed, no_serial, bad_reply) with the host's message.
+Outcome<HostSlots> read_host_slots();
+
+struct HostUploadArgs
+{
+    std::optional<int> plate; // made the current plate first; none: the current plate
+    std::string        filename; // empty: the name the upload dialog offers
+    bool               start_print = false;
+    // The plate's filaments (SlotAssignment::tool from 0) onto the slots: a Flashforge slot's id, or a CANVAS tray's
+    // place in HostSlots::canvas from 1. None: the dialog's automatic mapping.
+    std::optional<std::vector<SlotAssignment>> mapping;
+    // The host's options; none: the dialog's default. Flashforge: leveling, time_lapse, use_material_station,
+    // flow_calibration. ElegooLink: time_lapse, leveling (heated bed leveling).
+    std::optional<bool> leveling, time_lapse, use_material_station, flow_calibration;
+};
+struct HostUploadQueued
+{
+    HostSlotsKind               kind = HostSlotsKind::None;
+    std::vector<SlotAssignment> mapping;       // the mapping sent, a CANVAS tray as its place in the list from 0
+    size_t                      queue_row = 0; // the upload queue's row the upload takes, from 0
+};
+// Uploads the plate to the selected printer's print host with no dialog, as its upload dialog's Upload, or Upload and
+// Print with start_print, does with the answers given: the slots read and the mapping checked as the dialog checks it,
+// then the upload queued (Plater::send_gcode_legacy() with answers), which runs in the background as a row of the
+// upload queue. A refusal after the named plate was selected makes the plate that was current before current again.
+// UI thread.
+// Refuses: no_print_host, host_not_supported (a host other than a Flashforge with local API credentials or an
+// ElegooLink host), no_such_plate, plate_not_selected, not_sliced, what read_host_slots() gives for a failed read,
+// no_material_station (use_material_station on a printer without one), a mapping that does not fit under its
+// SlotMappingProblem code (unmapped_filament, no_such_filament, no_such_slot, empty_slot, material_mismatch),
+// mapping_not_offered (a mapping for a host with no slots), upload_not_queued.
+Outcome<HostUploadQueued> upload_to_host(const HostUploadArgs& args);
 
 // The printer the Device tab is connected to (DeviceManager::get_selected_machine()), or null with none. UI thread.
 MachineObject* connected_printer();

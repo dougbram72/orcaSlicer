@@ -446,8 +446,11 @@ TEST_CASE("only deleting a preset, uninstalling a plugin and stopping a print ar
     // runs its code, a cloud plugin is downloaded, and Unsubscribe ends a subscription.
     const std::set<std::string> plugins_reaching_out{"plugin_enable", "plugin_reload", "plugin_uninstall"};
     // The printing commands: the Print button's dialogs print on a printer, the host test asks the print host, and the
-    // job commands send the printer a command. printer_status reads what the app holds and reaches nothing.
-    const std::set<std::string> printing_reaching_out{"print_start", "printer_test_host", "print_pause", "print_resume", "print_stop"};
+    // job commands send the printer a command, printer_list_slots asks the printer and printer_upload sends it a file.
+    // printer_status reads what the app holds and reaches nothing.
+    const std::set<std::string> printing_reaching_out{"print_start",       "printer_test_host", "printer_list_slots",
+                                                      "printer_upload",    "print_pause",       "print_resume",
+                                                      "print_stop"};
     std::set<std::string> destructive;
     for (const NativeCommand& c : NativeCommands::instance().commands()) {
         if (c.group == Slic3r::GUI::kDesignGroup)

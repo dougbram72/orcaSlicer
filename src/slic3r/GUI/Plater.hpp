@@ -67,6 +67,7 @@ class TextInput;
 namespace Slic3r {
 
 struct PlateData;
+struct FilamentInfo;
 typedef std::vector<PlateData*> PlateDataPtrs;
 struct PublishedMaterialEntry;
 class TriangleMesh;
@@ -401,6 +402,16 @@ private:
 
     wxBoxSizer* m_scrolled_sizer = nullptr;
     bool            m_need_auto_sync_after_connect_printer{false};
+};
+
+// What a print host's upload dialog would answer, given by a caller that sends without one (the MCP server's
+// printer_upload): the file name on the host (empty: the name the dialog offers), whether the host starts the print,
+// and the host's own options and filament mapping as the dialog's extendedInfo() gives them.
+struct HostUploadAnswers
+{
+    std::string                        filename;
+    bool                               start_print = false;
+    std::map<std::string, std::string> extended_info;
 };
 
 class Plater: public wxPanel
@@ -752,7 +763,12 @@ public:
     /* -1: send current gcode if not specified
      * -2: send all gcode to target machine */
     int send_gcode(int plate_idx = -1, Export3mfProgressFn proFn = nullptr);
-    void send_gcode_legacy(int plate_idx = -1, Export3mfProgressFn proFn = nullptr);
+    // Uploads the plate to the selected printer's print host: through its upload dialog, or with `answers` without one.
+    // Returns whether the upload was queued.
+    bool send_gcode_legacy(int plate_idx = -1, Export3mfProgressFn proFn = nullptr, const HostUploadAnswers* answers = nullptr);
+    // The filaments the plate is sliced with, each with its type, colour and filament id from the project's filament
+    // presets, as a print host's upload dialog maps them onto the printer's slots.
+    std::vector<FilamentInfo> plate_send_filaments(int plate_idx);
     int export_config_3mf(int plate_idx = -1, Export3mfProgressFn proFn = nullptr);
     //BBS jump to nonitor after print job finished
     void send_calibration_job_finished(wxCommandEvent &evt);

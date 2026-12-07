@@ -18,16 +18,23 @@
 #include "slic3r/GUI/MainFrame.hpp"
 #include "slic3r/GUI/PartPlate.hpp"
 #include "slic3r/GUI/Plater.hpp"
+#include "slic3r/GUI/PrintHostDialogs.hpp"
+#include "slic3r/Utils/ElegooCc2Protocol.hpp"
+#include "slic3r/Utils/ElegooLink.hpp"
+#include "slic3r/Utils/Flashforge.hpp"
 #include "slic3r/Utils/IPrinterAgent.hpp"
 #include "slic3r/Utils/PrintHost.hpp"
+#include "slic3r/Utils/PrintHostSlots.hpp"
 
 #include "libslic3r/Config.hpp"
 #include "libslic3r/Preset.hpp"
 #include "libslic3r/PresetBundle.hpp"
 #include "libslic3r/PrintConfig.hpp"
+#include "libslic3r/ProjectTask.hpp"
 
 #include <algorithm>
 #include <cassert>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -160,6 +167,175 @@ Outcome<HostTested> test_print_host()
         ok = host->test(message);
     }
     return HostTested{ok, into_u8(ok ? host->get_test_ok_msg() : host->get_test_failed_msg(message))};
+}
+
+namespace {
+
+// The selected printer's print host and the kind of slots it feeds; null for none.
+struct SlotHost
+{
+    DynamicPrintConfig         config;
+    std::unique_ptr<PrintHost> host;
+    HostSlotsKind              kind = HostSlotsKind::None;
+    bool                       flashforge_without_credentials = false;
+};
+
+SlotHost slot_host()
+{
+    SlotHost out;
+    // A copy, as the upload dialog's host is made from one: nothing the host reads or keeps reaches the preset.
+    out.config = wxGetApp().preset_bundle->printers.get_edited_preset().config;
+    out.host.reset(PrintHost::get_print_host(&out.config));
+    if (const auto* flashforge = dynamic_cast<const Flashforge*>(out.host.get())) {
+        const auto* serial = out.config.option<ConfigOptionString>("flashforge_serial_number");
+        const auto* code   = out.config.option<ConfigOptionString>("printhost_apikey");
+        if (serial != nullptr && !serial->value.empty() && code != nullptr && !code->value.empty())
+            out.kind = HostSlotsKind::FlashforgeIfs;
+        else
+            out.flashforge_without_credentials = true;
+    } else if (const auto* elegoo = dynamic_cast<const ElegooLink*>(out.host.get()); elegoo != nullptr && elegoo->is_cc2())
+        out.kind = HostSlotsKind::ElegooCanvas;
+    return out;
+}
+
+Refusal slots_failure(PrintHostSlotsFailure failure, const wxString& message)
+{
+    const char* code = print_host_slots_failure_code(failure);
+    return Refusal{RefusalKind::Precondition, *code != '\0' ? code : "bad_reply",
+                   L("The printer's filament slots could not be read: %1%"), {into_u8(message)}};
+}
+
+Outcome<HostSlots> read_slots(const SlotHost& target)
+{
+    HostSlots slots;
+    slots.kind = target.kind;
+    wxString              message;
+    PrintHostSlotsFailure failure = PrintHostSlotsFailure::BadReply;
+    // The read blocks the UI, as the upload dialog's does.
+    wxBusyCursor wait;
+    if (target.kind == HostSlotsKind::FlashforgeIfs) {
+        if (!static_cast<const Flashforge*>(target.host.get())->fetch_material_slots(slots.flashforge, &slots.material_station, message, &failure))
+            return slots_failure(failure, message);
+    } else if (target.kind == HostSlotsKind::ElegooCanvas) {
+        if (!static_cast<const ElegooLink*>(target.host.get())->fetch_canvas_trays(slots.canvas, message, &failure))
+            return slots_failure(failure, message);
+    }
+    return slots;
+}
+
+// A mapping problem in the numbers the upload dialog shows: filaments from 1, and a CANVAS tray from 1.
+Refusal mapping_refusal(const SlotMappingProblem& problem, HostSlotsKind kind)
+{
+    const std::string              code = problem.code;
+    const int                      slot = kind == HostSlotsKind::ElegooCanvas ? problem.slot + 1 : problem.slot;
+    const std::vector<std::string> args{std::to_string(problem.tool + 1), std::to_string(slot)};
+    if (code == "unmapped_filament")
+        return {RefusalKind::Precondition, problem.code, L("Filament %1% of the plate has no slot. Map every filament the plate uses."), args};
+    if (code == "no_such_filament")
+        return {RefusalKind::Precondition, problem.code, L("The plate does not use filament %1%."), args};
+    if (code == "no_such_slot")
+        return {RefusalKind::Precondition, problem.code, L("The printer has no slot %2%, named for filament %1%."), args};
+    if (code == "empty_slot")
+        return {RefusalKind::Precondition, problem.code, L("Slot %2%, named for filament %1%, holds no filament."), args};
+    return {RefusalKind::Precondition, problem.code, L("Slot %2% holds a material that filament %1% does not print with."), args};
+}
+
+} // namespace
+
+Outcome<HostSlots> read_host_slots()
+{
+    assert(wxThread::IsMain());
+    const SlotHost target = slot_host();
+    if (target.host == nullptr || print_host_address(target.config).empty())
+        return no_print_host();
+    if (target.flashforge_without_credentials)
+        return Refusal{RefusalKind::Precondition, "no_credentials",
+                       L("This Flashforge printer has no serial number and check code, which reading its slots needs. Set them in "
+                         "the printer's connection settings.")};
+    if (target.kind == HostSlotsKind::None)
+        return Refusal{RefusalKind::Precondition, "slots_not_offered", L("This printer's print host has no filament slots to read.")};
+    return read_slots(target);
+}
+
+Outcome<HostUploadQueued> upload_to_host(const HostUploadArgs& args)
+{
+    assert(wxThread::IsMain());
+    Plater&        plater = *wxGetApp().plater();
+    const SlotHost target = slot_host();
+    if (target.host == nullptr || print_host_address(target.config).empty())
+        return no_print_host();
+    const bool elegoo = dynamic_cast<const ElegooLink*>(target.host.get()) != nullptr;
+    if (target.kind != HostSlotsKind::FlashforgeIfs && !elegoo)
+        return Refusal{RefusalKind::Precondition, "host_not_supported",
+                       L("Uploading without a dialog is offered for a Flashforge printer with its serial number and check code, and "
+                         "for an ElegooLink printer. Use printer_send for this printer.")};
+    if (args.mapping && target.kind == HostSlotsKind::None)
+        return Refusal{RefusalKind::Precondition, "mapping_not_offered", L("This printer's print host has no filament slots to map.")};
+
+    const int previous = plater.get_partplate_list().get_curr_plate_index();
+    if (args.plate)
+        if (const Outcome<Done> selected = select_plate({*args.plate}); !selected)
+            return selected.refusal();
+    const auto restore = [&](Refusal why) {
+        if (args.plate && *args.plate != previous)
+            plater.select_plate(previous);
+        return why;
+    };
+    plater.apply_background_progress();
+    PartPlate* plate = plater.get_partplate_list().get_curr_plate();
+    if (plate == nullptr || !plate->is_slice_result_ready_for_print())
+        return restore(not_sliced(false));
+
+    const Outcome<HostSlots> slots = read_slots(target);
+    if (!slots)
+        return restore(slots.refusal());
+
+    const std::vector<FilamentInfo> filaments = plater.plate_send_filaments(PLATE_CURRENT_IDX);
+    HostUploadQueued                queued;
+    queued.kind = target.kind;
+    HostUploadAnswers answers;
+    answers.filename    = args.filename;
+    answers.start_print = args.start_print;
+    if (target.kind == HostSlotsKind::FlashforgeIfs) {
+        const bool manual = wxGetApp().preset_bundle->full_config().opt_bool("manual_filament_change");
+        FlashforgeUploadOptions options;
+        options.leveling_before_print = args.leveling.value_or(true);
+        options.time_lapse_video      = args.time_lapse.value_or(false);
+        options.flow_calibration      = args.flow_calibration.value_or(false);
+        options.use_material_station  = args.use_material_station.value_or(slots.value().material_station && !manual);
+        if (options.use_material_station && !slots.value().material_station)
+            return restore(Refusal{RefusalKind::Precondition, "no_material_station", L("This printer reports no IFS material station.")});
+        if (options.use_material_station) {
+            queued.mapping = args.mapping ? *args.mapping : flashforge_auto_mapping(slots.value().flashforge, filaments);
+            if (const auto problem = check_flashforge_mapping(filaments, slots.value().flashforge, queued.mapping))
+                return restore(mapping_refusal(*problem, target.kind));
+        } else if (args.mapping)
+            return restore(Refusal{RefusalKind::Precondition, "mapping_not_offered",
+                                   L("A mapping needs the IFS material station in use.")});
+        answers.extended_info = flashforge_upload_info(options, filaments, slots.value().flashforge, queued.mapping);
+    } else {
+        ElegooUploadOptions options;
+        options.bed_type            = static_cast<int>(BedType::btPTE);
+        options.time_lapse          = args.time_lapse.value_or(false);
+        options.heated_bed_leveling = args.leveling.value_or(false);
+        if (target.kind == HostSlotsKind::ElegooCanvas) {
+            if (args.mapping) {
+                queued.mapping = *args.mapping;
+                for (SlotAssignment& entry : queued.mapping)
+                    --entry.slot;
+            } else
+                queued.mapping = cc2_auto_mapping(slots.value().canvas, filaments);
+            if (const auto problem = check_cc2_mapping(filaments, slots.value().canvas, queued.mapping))
+                return restore(mapping_refusal(*problem, target.kind));
+        }
+        answers.extended_info = elegoo_upload_info(options, target.kind == HostSlotsKind::ElegooCanvas, slots.value().canvas, queued.mapping);
+    }
+
+    const PrintHostQueueDialog* queue = wxGetApp().mainframe->printhost_queue_dlg();
+    queued.queue_row                  = queue != nullptr ? queue->job_count() : 0;
+    if (!plater.send_gcode_legacy(PLATE_CURRENT_IDX, nullptr, &answers))
+        return restore(Refusal{RefusalKind::Precondition, "upload_not_queued", L("The upload could not be started.")});
+    return queued;
 }
 
 MachineObject* connected_printer()
