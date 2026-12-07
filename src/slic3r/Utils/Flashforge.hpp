@@ -7,6 +7,7 @@
 #include "PrintHost.hpp"
 #include "SerialMessage.hpp"
 #include "SerialMessageType.hpp"
+#include "PrintHostSlots.hpp"
 
 namespace Slic3r { enum GCodeFlavor : unsigned char; }
 
@@ -45,7 +46,9 @@ public:
     bool                       can_test() const override { return true; }
     PrintHostPostUploadActions get_post_upload_actions() const override { return PrintHostPostUploadAction::StartPrint; }
     std::string                get_host() const override { return m_host; }
-    bool                       fetch_material_slots(std::vector<FlashforgeMaterialSlot>& slots, bool* supports_material_station, wxString& msg) const;
+    // Reads the material station's slots over the local API. On failure `failure`, where given, says why.
+    bool                       fetch_material_slots(std::vector<FlashforgeMaterialSlot>& slots, bool* supports_material_station, wxString& msg,
+                                                    PrintHostSlotsFailure* failure = nullptr) const;
     // Parses a local API "detail" reply. Returns false when the body is not valid JSON.
     static bool                parse_material_slots(const std::string& body, std::vector<FlashforgeMaterialSlot>& slots, bool* supports_material_station);
     static bool                discover_printers(std::vector<FlashforgeDiscoveredPrinter>& printers, wxString& msg, int timeout_ms = 10000, int idle_timeout_ms = 1500, int max_retries = 3);
@@ -68,7 +71,8 @@ private:
     Slic3r::Utils::SerialMessage saveFileCommand         = {"~M29\r\n",Slic3r::Utils::Command};
     bool upload_local_api(PrintHostUpload upload_data, ProgressFn progress_fn, ErrorFn error_fn) const;
     bool test_local_api(wxString& msg) const;
-    bool request_local_api_json(const std::string& path, const std::string& body, std::string& response_body, wxString& error_msg) const;
+    bool request_local_api_json(const std::string& path, const std::string& body, std::string& response_body, wxString& error_msg,
+                                PrintHostSlotsFailure* failure = nullptr) const;
     std::string make_http_url(const std::string& path) const;
     std::string extract_host_name() const;
     bool connect(wxString& msg) const;

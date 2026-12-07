@@ -12,6 +12,7 @@
 #include "PrintHost.hpp"
 #include "OctoPrint.hpp"
 #include "ElegooCc2Protocol.hpp"
+#include "PrintHostSlots.hpp"
 
 class WebSocketClient;
 namespace boost { template <class T> class optional; }
@@ -36,7 +37,8 @@ public:
     bool can_test() const override { return true; }
     PrintHostPostUploadActions get_post_upload_actions() const override;
     bool is_cc2() const;
-    bool fetch_canvas_trays(std::vector<ElegooCanvasTray>& trays, wxString& error) const;
+    // Reads a CC2's CANVAS trays. On failure `failure`, where given, says why.
+    bool fetch_canvas_trays(std::vector<ElegooCanvasTray>& trays, wxString& error, PrintHostSlotsFailure* failure = nullptr) const;
 protected:
 #ifdef WIN32
     virtual bool upload_inner_with_resolved_ip(PrintHostUpload upload_data, ProgressFn prorgess_fn, ErrorFn error_fn, InfoFn info_fn, const boost::asio::ip::address& resolved_addr) const override;

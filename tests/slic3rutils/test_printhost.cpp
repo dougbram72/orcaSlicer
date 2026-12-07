@@ -1,5 +1,6 @@
 #include <catch2/catch_all.hpp>
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -24,6 +25,9 @@
 #include "slic3r/Utils/PrintHost.hpp"
 #include "slic3r/Utils/Flashforge.hpp"
 #include "slic3r/Utils/Http.hpp"
+#include "slic3r/Utils/ElegooCc2Protocol.hpp"
+#include "slic3r/Utils/PrintHostSlots.hpp"
+#include "libslic3r/ProjectTask.hpp"
 
 using namespace Slic3r;
 
@@ -415,4 +419,195 @@ TEST_CASE("A print host is tested only with an address and a test of its kind", 
     // A kind of host with no test.
     const TestPrintHost untestable;
     CHECK(code(&untestable, "192.168.1.20") == "host_cannot_be_tested");
+}
+
+namespace {
+
+FilamentInfo plate_filament(int tool, std::string type, std::string color)
+{
+    FilamentInfo filament;
+    filament.id    = tool;
+    filament.type  = std::move(type);
+    filament.color = std::move(color);
+    return filament;
+}
+
+FlashforgeMaterialSlot ifs_slot(int id, bool loaded, std::string material, std::string color)
+{
+    FlashforgeMaterialSlot slot;
+    slot.slot_id        = id;
+    slot.has_filament   = loaded;
+    slot.material_name  = std::move(material);
+    slot.material_color = std::move(color);
+    return slot;
+}
+
+ElegooCanvasTray canvas_tray(int canvas, int tray, int status, std::string type, std::string color)
+{
+    ElegooCanvasTray out;
+    out.canvas_id      = canvas;
+    out.tray_id        = tray;
+    out.status         = status;
+    out.filament_type  = std::move(type);
+    out.filament_color = std::move(color);
+    return out;
+}
+
+// The AD5X's four IFS slots as the printer reported them: black PLA, white PLA, orange PETG, and an empty one.
+std::vector<FlashforgeMaterialSlot> ad5x_slots()
+{
+    return {ifs_slot(1, true, "PLA", "#000000"), ifs_slot(2, true, "PLA", "#FFFFFF"), ifs_slot(3, true, "PETG", "#F88D36"),
+            ifs_slot(4, false, "", "")};
+}
+
+} // namespace
+
+TEST_CASE("Slot materials are matched by family", "[PrintHost][SlotMapping]")
+{
+    CHECK(normalize_slot_material("PLA+") == "PLA");
+    CHECK(normalize_slot_material("pla silk") == "SILK");
+    CHECK(normalize_slot_material("PLA-CF") == "PLACF");
+    CHECK(normalize_slot_material("ASA") == "ABS");
+    CHECK(normalize_slot_material("TPU 95A") == "TPU");
+    CHECK(normalize_slot_material("").empty());
+    CHECK(slot_material_fits("PLA", "PLA+"));
+    CHECK_FALSE(slot_material_fits("PLA", "PETG"));
+    CHECK_FALSE(slot_material_fits("", ""));
+}
+
+TEST_CASE("Slot colours are read with or without a hash, an alpha byte or a 0x prefix", "[PrintHost][SlotMapping]")
+{
+    CHECK(parse_slot_colour("#F88D36") == std::vector<int>{0xF8, 0x8D, 0x36});
+    CHECK(parse_slot_colour("f88d36ff") == std::vector<int>{0xF8, 0x8D, 0x36});
+    CHECK(parse_slot_colour("0x000000") == std::vector<int>{0, 0, 0});
+    CHECK_FALSE(parse_slot_colour("red").has_value());
+    CHECK_FALSE(parse_slot_colour("#12345").has_value());
+}
+
+TEST_CASE("The IFS automatic mapping picks the nearest colour among slots of the filament's material", "[PrintHost][SlotMapping]")
+{
+    const std::vector<FlashforgeMaterialSlot> slots = ad5x_slots();
+    // A near-white PLA takes the white PLA slot, not the black one.
+    CHECK(flashforge_auto_slot(slots, plate_filament(0, "PLA", "#F0F0F0")) == 2);
+    // A PETG of any colour takes the only PETG slot.
+    CHECK(flashforge_auto_slot(slots, plate_filament(0, "PETG", "#0000FF")) == 3);
+    // No slot holds ABS.
+    CHECK_FALSE(flashforge_auto_slot(slots, plate_filament(0, "ABS", "#000000")).has_value());
+
+    const std::vector<FilamentInfo>   filaments{plate_filament(0, "PLA", "#000000"), plate_filament(1, "ABS", "#000000")};
+    const std::vector<SlotAssignment> mapping = flashforge_auto_mapping(slots, filaments);
+    REQUIRE(mapping.size() == 1);
+    CHECK(mapping[0].tool == 0);
+    CHECK(mapping[0].slot == 1);
+}
+
+TEST_CASE("An IFS mapping is refused for what the send dialog refuses", "[PrintHost][SlotMapping]")
+{
+    const std::vector<FlashforgeMaterialSlot> slots = ad5x_slots();
+    const std::vector<FilamentInfo>           filaments{plate_filament(0, "PLA", "#000000"), plate_filament(1, "PETG", "#F88D36")};
+
+    CHECK_FALSE(check_flashforge_mapping(filaments, slots, {{0, 1}, {1, 3}}).has_value());
+
+    struct Case
+    {
+        std::vector<SlotAssignment> mapping;
+        std::string                 code;
+        int                         tool;
+    };
+    const Case c = GENERATE(Case{{{0, 1}}, "unmapped_filament", 1}, Case{{{0, 1}, {1, 3}, {2, 2}}, "no_such_filament", 2},
+                            Case{{{0, 9}, {1, 3}}, "no_such_slot", 0}, Case{{{0, 4}, {1, 3}}, "empty_slot", 0},
+                            Case{{{0, 3}, {1, 3}}, "material_mismatch", 0});
+    const std::optional<SlotMappingProblem> problem = check_flashforge_mapping(filaments, slots, c.mapping);
+    REQUIRE(problem.has_value());
+    CHECK(std::string(problem->code) == c.code);
+    CHECK(problem->tool == c.tool);
+}
+
+TEST_CASE("The IFS upload info carries the options and the mapping the host reads", "[PrintHost][SlotMapping]")
+{
+    const std::vector<FlashforgeMaterialSlot> slots = ad5x_slots();
+    const std::vector<FilamentInfo>           filaments{plate_filament(0, "PLA", "#111111")};
+
+    const auto info = flashforge_upload_info({true, false, true, false}, filaments, slots, {{0, 1}, {5, 2}});
+    CHECK(info.at("levelingBeforePrint") == "1");
+    CHECK(info.at("timeLapseVideo") == "0");
+    CHECK(info.at("useMatlStation") == "1");
+    CHECK(info.at("flowCalibration") == "0");
+    // The assignment of a tool the plate does not use is left out.
+    CHECK(info.at("gcodeToolCnt") == "1");
+    const nlohmann::json mappings = nlohmann::json::parse(info.at("materialMappings"));
+    REQUIRE(mappings.size() == 1);
+    CHECK(mappings[0]["toolId"] == 0);
+    CHECK(mappings[0]["slotId"] == 1);
+    CHECK(mappings[0]["materialName"] == "PLA");
+    CHECK(mappings[0]["toolMaterialColor"] == "#111111");
+    CHECK(mappings[0]["slotMaterialColor"] == "#000000");
+
+    // Without the material station the mapping is not sent.
+    const auto direct = flashforge_upload_info({true, false, false, false}, filaments, slots, {{0, 1}});
+    CHECK(direct.at("useMatlStation") == "0");
+    CHECK(direct.at("gcodeToolCnt") == "0");
+    CHECK(direct.at("materialMappings") == "[]");
+}
+
+TEST_CASE("The CANVAS automatic mapping prefers a tray of the same colour, then the tool's tray, then the first loaded", "[PrintHost][SlotMapping]")
+{
+    // The CC2's four trays as the printer reported them, the first one empty here.
+    const std::vector<ElegooCanvasTray> trays{canvas_tray(0, 0, 0, "PETG", "#F88D36"), canvas_tray(0, 1, 1, "PETG", "#000000"),
+                                              canvas_tray(0, 2, 1, "PLA", "#A03BF7"), canvas_tray(0, 3, 1, "PLA", "#FFFFFF")};
+    CHECK(cc2_auto_tray(trays, plate_filament(0, "PLA", "#ffffff")) == 3);
+    // No colour matches: tool 2 takes tray 2 of CANVAS 0.
+    CHECK(cc2_auto_tray(trays, plate_filament(2, "PLA", "#123456")) == 2);
+    // No colour and no loaded tray of its number (tray 0 is empty): the first loaded tray.
+    CHECK(cc2_auto_tray(trays, plate_filament(0, "PLA", "#123456")) == 1);
+    CHECK(cc2_auto_tray({}, plate_filament(0, "PLA", "#123456")) == -1);
+}
+
+TEST_CASE("A CANVAS mapping is refused for a tray that is not there or is empty", "[PrintHost][SlotMapping]")
+{
+    const std::vector<ElegooCanvasTray> trays{canvas_tray(0, 0, 0, "", ""), canvas_tray(0, 1, 1, "PLA", "#FFFFFF")};
+    const std::vector<FilamentInfo>     filaments{plate_filament(0, "PLA", "#FFFFFF"), plate_filament(1, "PLA", "#000000")};
+
+    // A filament left out is the printer's to choose.
+    CHECK_FALSE(check_cc2_mapping(filaments, trays, {{0, 1}}).has_value());
+    const auto empty = check_cc2_mapping(filaments, trays, {{0, 0}});
+    REQUIRE(empty.has_value());
+    CHECK(std::string(empty->code) == "empty_slot");
+    const auto missing = check_cc2_mapping(filaments, trays, {{0, 2}});
+    REQUIRE(missing.has_value());
+    CHECK(std::string(missing->code) == "no_such_slot");
+    const auto unused = check_cc2_mapping(filaments, trays, {{5, 1}});
+    REQUIRE(unused.has_value());
+    CHECK(std::string(unused->code) == "no_such_filament");
+}
+
+TEST_CASE("The ElegooLink upload info carries the CANVAS slot map only for a CC2", "[PrintHost][SlotMapping]")
+{
+    const std::vector<ElegooCanvasTray> trays{canvas_tray(0, 0, 1, "PLA", "#FFFFFF"), canvas_tray(1, 2, 1, "PLA", "#000000")};
+
+    const auto cc2 = elegoo_upload_info({1, true, false}, true, trays, {{0, 1}});
+    CHECK(cc2.at("bedType") == "1");
+    CHECK(cc2.at("timeLapse") == "1");
+    CHECK(cc2.at("heatedBedLeveling") == "0");
+    std::vector<ElegooSlotMapEntry> entries;
+    std::string                     error;
+    REQUIRE(canvas_slot_map_from_json(cc2.at("canvas_slot_map"), entries, error));
+    REQUIRE(entries.size() == 1);
+    CHECK(entries[0].t == 0);
+    CHECK(entries[0].canvas_id == 1);
+    CHECK(entries[0].tray_id == 2);
+
+    const auto other = elegoo_upload_info({1, false, true}, false, trays, {{0, 1}});
+    CHECK(other.count("canvas_slot_map") == 0);
+    CHECK(other.at("heatedBedLeveling") == "1");
+}
+
+TEST_CASE("Slot read failures have stable ids", "[PrintHost][SlotMapping]")
+{
+    CHECK(std::string(print_host_slots_failure_code(PrintHostSlotsFailure::AuthFailed)) == "auth_failed");
+    CHECK(std::string(print_host_slots_failure_code(PrintHostSlotsFailure::Unreachable)) == "unreachable");
+    CHECK(std::string(print_host_slots_failure_code(PrintHostSlotsFailure::NoCredentials)) == "no_credentials");
+    CHECK(std::string(print_host_slots_failure_code(PrintHostSlotsFailure::NoSerial)) == "no_serial");
+    CHECK(std::string(print_host_slots_failure_code(PrintHostSlotsFailure::BadReply)) == "bad_reply");
+    CHECK(std::string(print_host_slots_failure_code(PrintHostSlotsFailure::None)).empty());
 }

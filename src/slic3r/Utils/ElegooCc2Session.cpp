@@ -76,11 +76,13 @@ public:
         const auto endpoints = resolver.resolve(host, "1883", rec);
         if (rec) {
             error = "Could not resolve " + host + ": " + rec.message();
+            m_failure = PrintHostSlotsFailure::Unreachable;
             return false;
         }
         const auto connect_ec = connect_until_done(m_ioc, m_stream, endpoints, m_timeout);
         if (connect_ec) {
             error = "Could not open MQTT on port 1883: " + connect_ec.message();
+            m_failure = PrintHostSlotsFailure::Unreachable;
             return false;
         }
 
@@ -94,9 +96,10 @@ public:
         if (!wait_for([](const MqttDecoded& packet) { return packet.kind == MqttDecodedKind::Connack; }, connack, error))
             return false;
         if (connack.connack_code != 0) {
-            if (connack.connack_code == 4 || connack.connack_code == 5)
-                error = "The printer rejected the access code.";
-            else
+            if (connack.connack_code == 4 || connack.connack_code == 5) {
+                error     = "The printer rejected the access code.";
+                m_failure = PrintHostSlotsFailure::AuthFailed;
+            } else
                 error = "MQTT connection was refused (" + std::to_string(connack.connack_code) + ").";
             return false;
         }
@@ -143,6 +146,9 @@ public:
         response = std::move(reply.publish.payload);
         return true;
     }
+
+    // Why open() or command() failed: unreachable, auth_failed, else bad_reply.
+    PrintHostSlotsFailure failure() const { return m_failure; }
 
 private:
     using json = nlohmann::json;
@@ -242,6 +248,7 @@ private:
     }
 
     std::chrono::milliseconds  m_timeout;
+    PrintHostSlotsFailure      m_failure{PrintHostSlotsFailure::BadReply};
     boost::asio::io_context    m_ioc;
     boost::beast::tcp_stream   m_stream;
     MqttPacketDecoder          m_decoder;
@@ -317,16 +324,23 @@ bool elegoo_cc2_fetch_canvas(const std::string&             host,
                              const std::string&             serial,
                              const std::string&             password,
                              std::vector<ElegooCanvasTray>& trays,
-                             std::string&                   error)
+                             std::string&                   error,
+                             PrintHostSlotsFailure*         failure)
 {
     trays.clear();
     Cc2MqttSession session(std::chrono::seconds(6));
-    if (!session.open(host, serial, password, error))
+    std::string    response;
+    if (!session.open(host, serial, password, error) || !session.command(build_cc2_get_canvas(1), 1, response, error)) {
+        if (failure != nullptr)
+            *failure = session.failure();
         return false;
-    std::string response;
-    if (!session.command(build_cc2_get_canvas(1), 1, response, error))
+    }
+    if (!parse_canvas_status(response, trays, error)) {
+        if (failure != nullptr)
+            *failure = PrintHostSlotsFailure::BadReply;
         return false;
-    return parse_canvas_status(response, trays, error);
+    }
+    return true;
 }
 
 bool elegoo_cc2_start_print(const std::string&          host,

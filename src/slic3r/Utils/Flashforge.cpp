@@ -515,21 +515,26 @@ bool Flashforge::test_local_api(wxString& msg) const
     return request_local_api_json("detail", json{{"serialNumber", m_serial_number}, {"checkCode", m_check_code}}.dump(), body, msg);
 }
 
-bool Flashforge::fetch_material_slots(std::vector<FlashforgeMaterialSlot>& slots, bool* supports_material_station, wxString& msg) const
+bool Flashforge::fetch_material_slots(std::vector<FlashforgeMaterialSlot>& slots, bool* supports_material_station, wxString& msg,
+                                      PrintHostSlotsFailure* failure) const
 {
     slots.clear();
 
     if (m_serial_number.empty() || m_check_code.empty()) {
         msg = _(L("Flashforge local API requires both serial number and access code."));
+        if (failure != nullptr)
+            *failure = PrintHostSlotsFailure::NoCredentials;
         return false;
     }
 
     std::string body;
-    if (!request_local_api_json("detail", json{{"serialNumber", m_serial_number}, {"checkCode", m_check_code}}.dump(), body, msg))
+    if (!request_local_api_json("detail", json{{"serialNumber", m_serial_number}, {"checkCode", m_check_code}}.dump(), body, msg, failure))
         return false;
 
     if (!parse_material_slots(body, slots, supports_material_station)) {
         msg = _(L("Flashforge returned an invalid JSON response."));
+        if (failure != nullptr)
+            *failure = PrintHostSlotsFailure::BadReply;
         return false;
     }
 
@@ -655,7 +660,8 @@ bool Flashforge::upload_local_api(PrintHostUpload upload_data, ProgressFn progre
     return res;
 }
 
-bool Flashforge::request_local_api_json(const std::string& path, const std::string& body, std::string& response_body, wxString& error_msg) const
+bool Flashforge::request_local_api_json(const std::string& path, const std::string& body, std::string& response_body, wxString& error_msg,
+                                        PrintHostSlotsFailure* failure) const
 {
     bool ok = true;
     auto http = Http::post(make_http_url(path));
@@ -663,13 +669,23 @@ bool Flashforge::request_local_api_json(const std::string& path, const std::stri
         .set_post_body(body)
         .on_complete([&](std::string body_text, unsigned) {
             response_body = std::move(body_text);
-            if (!validate_local_api_response(response_body, error_msg))
+            if (!validate_local_api_response(response_body, error_msg)) {
                 ok = false;
+                // A reply that reads as JSON with a non-zero code is the printer refusing the request, which for these
+                // requests, that carry only the serial number and check code, means it refused those.
+                const auto parsed = json::parse(response_body, nullptr, false, true);
+                if (failure != nullptr)
+                    *failure = parsed.is_object() ? PrintHostSlotsFailure::AuthFailed : PrintHostSlotsFailure::BadReply;
+            }
         })
         .on_error([&](std::string body_text, std::string error, unsigned status) {
             response_body = std::move(body_text);
             error_msg     = format_error(response_body, error, status);
             ok            = false;
+            if (failure != nullptr)
+                *failure = status == 0                  ? PrintHostSlotsFailure::Unreachable :
+                           status == 401 || status == 403 ? PrintHostSlotsFailure::AuthFailed :
+                                                            PrintHostSlotsFailure::BadReply;
         })
         .perform_sync();
     return ok;

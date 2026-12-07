@@ -86,6 +86,7 @@
 #include "format.hpp"
 #include "../Utils/CrealityPrint.hpp"
 #include "../Utils/Http.hpp"
+#include "../Utils/PrintHostSlots.hpp"
 #include "BitmapComboBox.hpp"
 #include "libslic3r_version.h"
 #include "wxExtensions.hpp"
@@ -108,23 +109,6 @@ namespace {
 wxColour contrasting_text_color(const wxColour& background)
 {
     return background.GetLuminance() < 0.60 ? *wxWHITE : wxColour("#303030");
-}
-
-long long color_distance_sq(const wxColour& lhs, const wxColour& rhs)
-{
-    const long long dr = static_cast<long long>(lhs.Red()) - static_cast<long long>(rhs.Red());
-    const long long dg = static_cast<long long>(lhs.Green()) - static_cast<long long>(rhs.Green());
-    const long long db = static_cast<long long>(lhs.Blue()) - static_cast<long long>(rhs.Blue());
-    return dr * dr + dg * dg + db * db;
-}
-
-std::string normalize_hex_color(std::string color)
-{
-    if (!color.empty() && color.front() == '#')
-        color.erase(color.begin());
-    for (char& ch : color)
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return color;
 }
 
 class FlashforgeSlotCard : public wxPanel
@@ -918,43 +902,13 @@ void FlashforgePrintHostSendDialog::EndModal(int ret)
 
 std::map<std::string, std::string> FlashforgePrintHostSendDialog::extendedInfo() const
 {
-    json mappings = json::array();
-    int  mapped_count = 0;
-
-    if (m_use_material_station) {
-        for (const auto& row : m_mapping_rows) {
-            auto* card = as_ff_map_widget(row.card);
-            if (card == nullptr || row.tool_id < 0)
-                continue;
-
-            const int slot_id = card->selected_slot_id();
-            if (slot_id <= 0)
-                continue;
-
-            const auto filament_it = std::find_if(m_project_filaments.begin(), m_project_filaments.end(), [&](const FilamentInfo& item) { return item.id == row.tool_id; });
-            const auto slot_it     = std::find_if(m_slots.begin(), m_slots.end(), [&](const FlashforgeMaterialSlot& slot) { return slot.slot_id == slot_id; });
-            if (filament_it == m_project_filaments.end() || slot_it == m_slots.end())
-                continue;
-
-            mappings.push_back({
-                {"toolId", filament_it->id},
-                {"slotId", slot_it->slot_id},
-                {"materialName", slot_it->material_name},
-                {"toolMaterialColor", filament_it->color},
-                {"slotMaterialColor", slot_it->material_color}
-            });
-            ++mapped_count;
-        }
-    }
-
-    return {
-        {"levelingBeforePrint", m_leveling_before_print ? "1" : "0"},
-        {"timeLapseVideo", m_time_lapse_video ? "1" : "0"},
-        {"useMatlStation", m_use_material_station ? "1" : "0"},
-        {"flowCalibration", m_flow_calibration ? "1" : "0"},
-        {"gcodeToolCnt", std::to_string(mapped_count)},
-        {"materialMappings", mappings.dump()}
-    };
+    std::vector<SlotAssignment> mapping;
+    if (m_use_material_station)
+        for (const auto& row : m_mapping_rows)
+            if (auto* card = as_ff_map_widget(row.card); card != nullptr && row.tool_id >= 0 && card->selected_slot_id() > 0)
+                mapping.push_back({row.tool_id, card->selected_slot_id()});
+    return flashforge_upload_info({m_leveling_before_print, m_time_lapse_video, m_use_material_station, m_flow_calibration},
+                                  m_project_filaments, m_slots, mapping);
 }
 
 void FlashforgePrintHostSendDialog::load_slots()
@@ -1043,21 +997,8 @@ void FlashforgePrintHostSendDialog::auto_assign_mappings()
         if (card == nullptr)
             continue;
 
-        const wxColour filament_color = to_wx_colour(filament.color);
-        const Slic3r::FlashforgeMaterialSlot* best_slot = nullptr;
-        long long best_distance = std::numeric_limits<long long>::max();
-
-        for (const auto& slot : m_slots) {
-            if (!slot.has_filament || !slot_matches_filament(slot, filament))
-                continue;
-
-            const long long distance = color_distance_sq(filament_color, to_wx_colour(slot.material_color));
-            if (best_slot == nullptr || distance < best_distance) {
-                best_slot = &slot;
-                best_distance = distance;
-            }
-        }
-
+        const std::optional<int>              best_id   = flashforge_auto_slot(m_slots, filament);
+        const Slic3r::FlashforgeMaterialSlot* best_slot = best_id ? find_slot_by_id(std::to_string(*best_id)) : nullptr;
         if (best_slot != nullptr)
             card->set_slot_selection(best_slot->slot_id, to_wx_colour(best_slot->material_color));
         else
@@ -1122,12 +1063,7 @@ const FilamentInfo* FlashforgePrintHostSendDialog::find_filament_by_tool_id(int 
 
 bool FlashforgePrintHostSendDialog::slot_matches_filament(const Slic3r::FlashforgeMaterialSlot& slot, const FilamentInfo& filament) const
 {
-    if (!slot.has_filament)
-        return false;
-
-    const std::string project_material = normalize_material(!filament.type.empty() ? filament.type : filament.get_display_filament_type());
-    const std::string slot_material    = normalize_material(slot.material_name);
-    return !project_material.empty() && !slot_material.empty() && project_material == slot_material;
+    return slot.has_filament && slot_material_fits(slot.material_name, !filament.type.empty() ? filament.type : filament.get_display_filament_type());
 }
 
 bool FlashforgePrintHostSendDialog::validate_before_close()
@@ -1161,41 +1097,6 @@ bool FlashforgePrintHostSendDialog::validate_before_close()
     }
 
     return true;
-}
-
-std::string FlashforgePrintHostSendDialog::normalize_material(const std::string& material) const
-{
-    std::string normalized = boost::to_upper_copy(material);
-    normalized.erase(std::remove_if(normalized.begin(), normalized.end(), [](unsigned char ch) { return !std::isalnum(ch); }), normalized.end());
-
-    if (normalized.empty())
-        return {};
-
-    if (normalized.find("SILK") != std::string::npos)
-        return "SILK";
-
-    if (normalized.find("PLA") != std::string::npos && normalized.find("CF") != std::string::npos)
-        return "PLACF";
-    if (normalized.find("PETG") != std::string::npos && normalized.find("CF") != std::string::npos)
-        return "PETGCF";
-
-    if (normalized == "PLA" || normalized == "PLA+" || normalized == "PLAPLUS")
-        return "PLA";
-    if (normalized.find("PLA") != std::string::npos)
-        return "PLA";
-
-    if (normalized == "ABS" || normalized.find("ABS") != std::string::npos)
-        return "ABS";
-    if (normalized == "ASA" || normalized.find("ASA") != std::string::npos)
-        return "ABS";
-
-    if (normalized.find("PETG") != std::string::npos)
-        return "PETG";
-
-    if (normalized.find("TPU") != std::string::npos || normalized.find("TPE") != std::string::npos || normalized.find("FLEX") != std::string::npos)
-        return "TPU";
-
-    return normalized;
 }
 
 wxColour FlashforgePrintHostSendDialog::to_wx_colour(const std::string& color) const
@@ -1961,10 +1862,6 @@ void ElegooPrintHostSendDialog::add_canvas_mapping()
         label->SetMinSize(wxSize(FromDIP(150), -1));
 
         auto* combo = new ::ComboBox(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxSize(FromDIP(280), -1), 0, nullptr, wxCB_READONLY);
-        const std::string want         = normalize_hex_color(filament.color);
-        int               color_match  = -1;
-        int               id_match     = -1;
-        int               first_loaded = -1;
         for (size_t i = 0; i < m_trays.size(); ++i) {
             const ElegooCanvasTray& tray = m_trays[i];
             wxString                item = format_wxstr(_L("Tray %1%"), tray.tray_id + 1);
@@ -1975,16 +1872,9 @@ void ElegooPrintHostSendDialog::add_canvas_mapping()
             if (tray.status == 0)
                 item += "  " + _L("(empty)");
             combo->Append(item);
-            if (tray.status != 0 && first_loaded < 0)
-                first_loaded = static_cast<int>(i);
-            if (tray.status != 0 && color_match < 0 && !want.empty() && normalize_hex_color(tray.filament_color) == want)
-                color_match = static_cast<int>(i);
-            if (tray.status != 0 && id_match < 0 && tray.canvas_id == 0 && tray.tray_id == filament.id)
-                id_match = static_cast<int>(i);
         }
-        const int selected = color_match >= 0 ? color_match : (id_match >= 0 ? id_match : (first_loaded >= 0 ? first_loaded : 0));
         if (combo->GetCount() > 0)
-            combo->SetSelection(selected);
+            combo->SetSelection(cc2_auto_tray(m_trays, filament));
         m_canvas_combos.push_back(combo);
         m_canvas_tools.push_back(filament.id);
         row->Add(label, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
@@ -1996,26 +1886,12 @@ void ElegooPrintHostSendDialog::add_canvas_mapping()
 
 std::map<std::string, std::string> ElegooPrintHostSendDialog::extendedInfo() const
 {
-    std::map<std::string, std::string> info{{"bedType", std::to_string(static_cast<int>(m_BedType))},
-                                            {"timeLapse", std::to_string(m_timeLapse)},
-                                            {"heatedBedLeveling", std::to_string(m_heatedBedLeveling)}};
-    if (!m_cc2)
-        return info;
-
-    std::vector<ElegooSlotMapEntry> entries;
-    const size_t                    count = std::min(m_canvas_combos.size(), m_canvas_tools.size());
-    for (size_t i = 0; i < count; ++i) {
-        ::ComboBox* combo = m_canvas_combos[i];
-        if (combo == nullptr)
-            continue;
-        const int selection = combo->GetSelection();
-        if (selection < 0 || static_cast<size_t>(selection) >= m_trays.size())
-            continue;
-        const ElegooCanvasTray& tray = m_trays[static_cast<size_t>(selection)];
-        entries.push_back(ElegooSlotMapEntry{m_canvas_tools[i], tray.canvas_id, tray.tray_id});
-    }
-    info["canvas_slot_map"] = canvas_slot_map_to_json(entries);
-    return info;
+    std::vector<SlotAssignment> mapping;
+    const size_t                count = std::min(m_canvas_combos.size(), m_canvas_tools.size());
+    for (size_t i = 0; i < count; ++i)
+        if (m_canvas_combos[i] != nullptr && m_canvas_combos[i]->GetSelection() >= 0)
+            mapping.push_back({m_canvas_tools[i], m_canvas_combos[i]->GetSelection()});
+    return elegoo_upload_info({static_cast<int>(m_BedType), m_timeLapse != 0, m_heatedBedLeveling != 0}, m_cc2, m_trays, mapping);
 }
 
 void ElegooPrintHostSendDialog::EndModal(int ret)

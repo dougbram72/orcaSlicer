@@ -301,7 +301,6 @@ private:
     const FilamentInfo* find_filament_by_tool_id(int tool_id) const;
     bool slot_matches_filament(const Slic3r::FlashforgeMaterialSlot& slot, const FilamentInfo& filament) const;
     bool validate_before_close();
-    std::string normalize_material(const std::string& material) const;
     wxColour to_wx_colour(const std::string& color) const;
 
 private:

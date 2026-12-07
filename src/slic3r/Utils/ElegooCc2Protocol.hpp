@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "PrintHostSlots.hpp"
+
 namespace Slic3r {
 
 // Centauri 2 / Centauri Carbon 2 CANVAS messages and the MQTT 3.1.1 packets
@@ -112,11 +114,13 @@ private:
 
 // Short LAN session: MQTT 3.1.1 on TCP 1883, then one command.
 bool elegoo_cc2_discover_serial(const std::string& host, std::string& serial, std::string& error);
+// On failure `failure`, where given, says why.
 bool elegoo_cc2_fetch_canvas(const std::string&             host,
                              const std::string&             serial,
                              const std::string&             password,
                              std::vector<ElegooCanvasTray>& trays,
-                             std::string&                   error);
+                             std::string&                   error,
+                             PrintHostSlotsFailure*         failure = nullptr);
 bool elegoo_cc2_start_print(const std::string&          host,
                             const std::string&          serial,
                             const std::string&          password,

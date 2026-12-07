@@ -420,12 +420,14 @@ namespace Slic3r {
         return classify_printer_model(m_printerModel) == ElegooPrinterType::CC2;
     }
 
-    bool ElegooLink::fetch_canvas_trays(std::vector<ElegooCanvasTray>& trays, wxString& error) const
+    bool ElegooLink::fetch_canvas_trays(std::vector<ElegooCanvasTray>& trays, wxString& error, PrintHostSlotsFailure* failure) const
     {
         trays.clear();
         const std::string host = Http::get_host_from_url(m_host);
         if (host.empty()) {
             error = _L("CANVAS trays were not read. The printer will choose the filament.");
+            if (failure != nullptr)
+                *failure = PrintHostSlotsFailure::Unreachable;
             return false;
         }
 
@@ -436,13 +438,15 @@ namespace Slic3r {
             if (!elegoo_cc2_discover_serial(host, sn, discover_error) || sn.empty()) {
                 BOOST_LOG_TRIVIAL(warning) << get_name() << ": CANVAS discovery failed: " << discover_error;
                 error = _L("CANVAS trays were not read. The printer will choose the filament.");
+                if (failure != nullptr)
+                    *failure = PrintHostSlotsFailure::NoSerial;
                 return false;
             }
             persist_sn(Http::get_host_header_value(m_host), token, sn);
         }
 
         std::string session_error;
-        if (!elegoo_cc2_fetch_canvas(host, sn, token, trays, session_error)) {
+        if (!elegoo_cc2_fetch_canvas(host, sn, token, trays, session_error, failure)) {
             BOOST_LOG_TRIVIAL(warning) << get_name() << ": CANVAS status failed: " << session_error;
             error = GUI::format_wxstr(_L("CANVAS trays were not read (%1%). The printer will choose the filament."), session_error);
             trays.clear();
