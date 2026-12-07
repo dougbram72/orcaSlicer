@@ -14,6 +14,10 @@
 #include <cctype>
 #include <cstddef>
 #include <limits>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
 
 namespace Slic3r {
 

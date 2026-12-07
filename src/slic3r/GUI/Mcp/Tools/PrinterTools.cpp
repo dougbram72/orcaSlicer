@@ -30,6 +30,7 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <cstddef>
 #include <chrono>
 #include <functional>
 #include <future>

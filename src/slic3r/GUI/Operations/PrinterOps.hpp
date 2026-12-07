@@ -7,6 +7,7 @@
 #include "slic3r/Utils/Flashforge.hpp"
 #include "slic3r/Utils/PrintHostSlots.hpp"
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <vector>

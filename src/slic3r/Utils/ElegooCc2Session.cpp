@@ -1,4 +1,5 @@
 #include "ElegooCc2Protocol.hpp"
+#include "PrintHostSlots.hpp"
 
 #include <array>
 #include <cctype>

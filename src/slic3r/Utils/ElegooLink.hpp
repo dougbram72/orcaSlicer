@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <boost/filesystem/path.hpp>
 #include <string>
+#include <vector>
 #include <wx/string.h>
 #include <boost/optional.hpp>
 #include <boost/asio/ip/address.hpp>
